@@ -181,7 +181,12 @@ function restoreSnapshot(owner) {
 
 // 手动刷新必须绕过缓存重新向云端确认；自动轮询仍可复用刚读到的数据。
 function refreshNow() {
-  invalidateReadCache();
+  // 只让这一页用到的读数过期。个人资料和后台缓存仍按各自的失效规则保留。
+  invalidateReadCache('device');
+  invalidateReadCache('care');
+  invalidateReadCache('links');
+  invalidateReadCache('window');
+  invalidateReadCache('view:device-home');
   void refresh();
 }
 // 先把这一轮要展示的全部数据读完，再一次性替换页面状态：中途不清空证据、不分批落地，

@@ -21,7 +21,8 @@ export const READ_TTL = {
   window: 30_000,
   links: 120_000,
   device: 120_000,
-  starter: 300_000
+  starter: 300_000,
+  profile: 300_000
 };
 
 const entries = new Map();

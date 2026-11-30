@@ -6,7 +6,7 @@ import MConfirmDialog from '../../components/mobile/MConfirmDialog.vue';
 import { useAuth } from '../../composables/useAuth.js';
 import { ADMIN_PAGE_SIZE, canChangeRole, formatAdminTime, isSuperAdminProfile, memberRoleLabel, personLabel, roleLabel } from '../../lib/admin-access.js';
 import { GENDER_OPTIONS, IDENTITY_OPTIONS, optionLabel } from '../../lib/profile-options.js';
-import { createAccount, getUser, listUsers, setUserRole } from '../../services/admin.service.js';
+import { createAccount, getUser, listUsers, peekAdminList, setUserRole } from '../../services/admin.service.js';
 
 const auth = useAuth();
 const superAdmin = computed(() => isSuperAdminProfile(auth.profile.value));
@@ -37,16 +37,26 @@ const roleAction = computed(() => {
     : { role: 'A', label: '设为管理员', title: '设为管理员？', message: '对方可以进入后台查阅并处理日常运营，但不能任命其他管理员，也不能手工创建账号。系统 ID 会按管理员重新分配。', danger: false };
 });
 
+function showCached(kind, args) {
+  const cached = peekAdminList(kind, args);
+  if (!cached || !Array.isArray(cached.rows)) { rows.value = []; loading.value = true; return; }
+  rows.value = cached.rows;
+  total.value = cached.total;
+  page.value = cached.page;
+  loading.value = false;
+}
 async function load() {
-  loading.value = true;
   error.value = '';
+  const args = { query: query.value, role: role.value, page: page.value };
+  showCached('users', args);
   try {
-    const result = await listUsers({ query: query.value, role: role.value, page: page.value });
+    const result = await listUsers(args);
     rows.value = result.rows;
     total.value = result.total;
     page.value = result.page;
+    error.value = '';
   } catch (cause) {
-    error.value = cause.message;
+    if (!rows.value.length) error.value = cause.message;
   } finally {
     loading.value = false;
   }
@@ -137,8 +147,8 @@ onMounted(load);
       <div class="admin-actions"><button class="m-primary" type="submit" :disabled="saving">{{ saving ? '创建中…' : '创建账号' }}</button></div>
     </form>
     <p v-if="created" class="admin-note" role="status">{{ created }}</p>
-    <p v-if="loading" class="admin-note" role="status">正在读取账号…</p>
-    <p v-else-if="error" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
+    <p v-if="loading && !rows.length" class="admin-note" role="status">正在读取账号…</p>
+    <p v-else-if="error && !rows.length" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
     <p v-else-if="!rows.length" class="admin-note">没有符合条件的账号。</p>
     <div v-else class="admin-table-wrap">
       <table class="admin-table">

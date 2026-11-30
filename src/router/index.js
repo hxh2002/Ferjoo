@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useAuth } from '../composables/useAuth.js';
-import { safeRedirect } from '../lib/accountNavigation.js';
+import { accountDestination, safeRedirect } from '../lib/accountNavigation.js';
 import { isWelcomeHost } from '../lib/site-entry.js';
 
 // 旧地址保留 redirect，书签、推送与已安装的 PWA 都能落到新信息架构。
@@ -64,6 +64,7 @@ const routes = [
           { path: 'bindings', name: 'admin-bindings', component: () => import('../views/admin/AdminBindings.vue'), meta: { title: '绑定关系' } },
           { path: 'rounds', name: 'admin-rounds', component: () => import('../views/admin/AdminRounds.vue'), meta: { title: '发酵轮次' } },
           { path: 'devices', name: 'admin-devices', component: () => import('../views/admin/AdminDevices.vue'), meta: { title: '设备' } },
+          { path: 'devices/:deviceId/history', name: 'admin-device-history', component: () => import('../views/admin/AdminDeviceHistory.vue'), meta: { title: '设备历史' } },
           { path: 'care', name: 'admin-care', component: () => import('../views/admin/AdminCare.vue'), meta: { title: '养护与反馈' } },
           { path: 'analytics', name: 'admin-analytics', component: () => import('../views/admin/AdminAnalytics.vue'), meta: { title: '埋点观察' } }
         ]
@@ -84,14 +85,24 @@ const router = createRouter({
 });
 
 router.beforeEach(async (to) => {
-  if (!to.meta.requiresAuth && !to.meta.requiresAdmin) return true;
   const auth = useAuth();
+  const authScreen = to.name === 'mobile-login' || to.name === 'mobile-register';
+  // 公开页不挡住首屏；会话恢复在后台进行。已从本地会话还原的账号可以先画上次的数据。
+  if (!to.meta.requiresAuth && !to.meta.requiresAdmin && !authScreen) {
+    void auth.init();
+    return true;
+  }
   await auth.init();
+  // 刷新停在登录/注册页时，本地会话还在就直接回到原来的页面，不必再输一次密码。
+  if (authScreen) return auth.user.value ? accountDestination(to, router) : true;
   if (!auth.user.value) {
     const redirect = safeRedirect(to.fullPath, router);
     const query = redirect ? { redirect } : {};
     return { name: 'mobile-login', query };
   }
+  // 已缓存的管理员先进入，布局会在资料复核后送走被取消的管理员。
+  // 缓存不是管理员时等待一次网络复核，避免刚被提升的人被旧资料挡在外面。
+  if (to.meta.requiresAdmin && auth.profile.value?.role !== 'A') await auth.refreshProfile();
   if (to.meta.requiresAdmin && auth.profile.value?.role !== 'A') return { path: '/device' };
   return true;
 });

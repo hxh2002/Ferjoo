@@ -3,7 +3,7 @@ import { onMounted, ref, watch } from 'vue';
 import AdminDrawer from '../../components/admin/AdminDrawer.vue';
 import AdminPager from '../../components/admin/AdminPager.vue';
 import { ADMIN_PAGE_SIZE, closureDetailLabel, formatAdminTime, formatRatio, personLabel, roundStatus } from '../../lib/admin-access.js';
-import { getRound, listRounds } from '../../services/admin.service.js';
+import { getRound, listRounds, peekAdminList } from '../../services/admin.service.js';
 
 const query = ref('');
 const status = ref('all');
@@ -18,16 +18,26 @@ const detailError = ref('');
 const selectedId = ref('');
 let timer;
 
+function showCached(args) {
+  const cached = peekAdminList('rounds', args);
+  if (!cached || !Array.isArray(cached.rows)) { rows.value = []; loading.value = true; return; }
+  rows.value = cached.rows;
+  total.value = cached.total;
+  page.value = cached.page;
+  loading.value = false;
+}
 async function load() {
-  loading.value = true;
   error.value = '';
+  const args = { query: query.value, status: status.value, page: page.value };
+  showCached(args);
   try {
-    const result = await listRounds({ query: query.value, status: status.value, page: page.value });
+    const result = await listRounds(args);
     rows.value = result.rows;
     total.value = result.total;
     page.value = result.page;
+    error.value = '';
   } catch (cause) {
-    error.value = cause.message;
+    if (!rows.value.length) error.value = cause.message;
   } finally {
     loading.value = false;
   }
@@ -61,8 +71,8 @@ onMounted(load);
         <option value="closed">已结束</option>
       </select>
     </div>
-    <p v-if="loading" class="admin-note" role="status">正在读取发酵轮次…</p>
-    <p v-else-if="error" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
+    <p v-if="loading && !rows.length" class="admin-note" role="status">正在读取发酵轮次…</p>
+    <p v-else-if="error && !rows.length" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
     <p v-else-if="!rows.length" class="admin-note">没有符合条件的发酵轮次。</p>
     <div v-else class="admin-table-wrap">
       <table class="admin-table">

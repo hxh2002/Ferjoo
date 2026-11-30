@@ -1,9 +1,51 @@
 import { hasSupabaseConfig, supabase } from '../lib/supabase.js';
 import { ADMIN_PAGE_SIZE, adminErrorMessage, ilikeTerm } from '../lib/admin-access.js';
+import { READ_TTL, cachedRead, invalidateReadCache, peekReadCache, readCacheKey } from '../lib/read-cache.js';
+import { readStoredSessionUser } from '../lib/session-user.js';
 import { ANALYTICS_SUMMARY_LIMIT, analyticsFilter, summarizeAnalytics } from '../lib/analytics-report.js';
+import { pickLatestPerBucket } from './device.service.js';
+import { roundDeviceWindows } from '../lib/round-device-attribution.js';
 
 const USER_FIELDS = 'id, system_user_id, role, is_super_admin, email, display_name, created_at, invite_quota, invited_count, invited_by, gender, birth_date, profile_identity';
 const DEVICE_FIELDS = 'device_id, name, model, firmware_version, bind_code, last_seen_at, created_at, updated_at';
+const MEASUREMENT_FIELDS = 'id, recorded_at, temperature_c, height_mm, height_delta_mm, humidity_percent, battery_percent, mode, sensor_error';
+const MEASUREMENT_PAGE = 1000;
+const MEASUREMENT_MAX_PAGES = 60;
+
+// 后台列表按当前登录账号分开缓存，避免换号后看到上一位管理员的页。
+const adminParts = {
+  overview: () => ['overview'],
+  users: ({ query = '', role = 'all', page = 0 } = {}) => ['users', query, role, page],
+  bindings: ({ query = '', page = 0 } = {}) => ['bindings', query, page],
+  starterLinks: ({ query = '', active = 'active', page = 0 } = {}) => ['starter-links', query, active, page],
+  rounds: ({ query = '', status = 'all', page = 0 } = {}) => ['rounds', query, status, page],
+  devices: ({ query = '', presence = 'all', page = 0 } = {}) => ['devices', query, presence, page],
+  starters: ({ query = '', archived = 'active', page = 0 } = {}) => ['starters', query, archived, page],
+  diagnoses: ({ query = '', page = 0 } = {}) => ['diagnoses', query, page],
+  feedback: ({ query = '', page = 0 } = {}) => ['feedback', query, page],
+  inquiries: ({ query = '', page = 0 } = {}) => ['inquiries', query, page]
+};
+
+function adminCacheKey(parts) {
+  const userId = readStoredSessionUser()?.id || '';
+  return userId ? readCacheKey(['admin', userId, ...parts]) : '';
+}
+
+function cachedAdmin(parts, loader) {
+  const key = adminCacheKey(parts);
+  if (!key) return loader();
+  return cachedRead(key, loader, { ttl: READ_TTL.records, persist: true, cacheable: (value) => value != null });
+}
+
+export function peekAdminList(kind, args) {
+  const build = adminParts[kind];
+  const key = build ? adminCacheKey(build(args)) : '';
+  return key ? peekReadCache(key, { stale: true }) : undefined;
+}
+
+function wroteAdmin() {
+  invalidateReadCache('admin');
+}
 
 function requireClient() {
   if (!hasSupabaseConfig || !supabase) throw new Error('Supabase 尚未配置。');
@@ -111,17 +153,17 @@ function applyIdSearch(query, term, groups) {
 }
 
 export function fetchOverview() {
-  return run(async () => {
+  return cachedAdmin(adminParts.overview(), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const { data, error } = await client.rpc('admin_overview');
     if (error) throw error;
     return data || {};
-  });
+  }));
 }
 
 export function listUsers({ query = '', role = 'all', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.users({ query, role, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -132,7 +174,7 @@ export function listUsers({ query = '', role = 'all', page = 0 } = {}) {
     const { data, error, count } = await request.order('created_at', { ascending: false }).range(window.from, window.to);
     if (error) throw error;
     return paged(data, count, window.page);
-  });
+  }));
 }
 
 export function getUser(userId) {
@@ -174,6 +216,7 @@ export function setUserRole(userId, role) {
     assertSuper(await assertAdmin(client));
     const { data, error } = await client.rpc('admin_set_role', { p_user_id: userId, p_role: role });
     if (error) throw error;
+    wroteAdmin();
     return data;
   });
 }
@@ -188,12 +231,13 @@ export function createAccount({ email, password, displayName }) {
       p_display_name: String(displayName || '').trim() || null
     });
     if (error) throw error;
+    wroteAdmin();
     return data;
   });
 }
 
 export function listBindings({ query = '', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.bindings({ query, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -216,11 +260,11 @@ export function listBindings({ query = '', page = 0 } = {}) {
       profile: profiles.get(row.user_id) || null,
       device: devices.get(row.device_id) || null
     })), count, window.page);
-  });
+  }));
 }
 
 export function listStarterLinks({ query = '', active = 'active', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.starterLinks({ query, active, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -255,11 +299,11 @@ export function listStarterLinks({ query = '', active = 'active', page = 0 } = {
       device: devices.get(row.device_id) || null,
       starter: starters.get(row.starter_id) || null
     })), count, window.page);
-  });
+  }));
 }
 
 export function listRounds({ query = '', status = 'all', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.rounds({ query, status, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -271,7 +315,7 @@ export function listRounds({ query = '', status = 'all', page = 0 } = {}) {
     });
     if (error) throw error;
     return { rows: data?.rows || [], total: data?.total || 0, page: window.page };
-  });
+  }));
 }
 
 export function getRound(id) {
@@ -285,7 +329,7 @@ export function getRound(id) {
 }
 
 export function listDevices({ query = '', presence = 'all', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.devices({ query, presence, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -308,7 +352,7 @@ export function listDevices({ query = '', presence = 'all', page = 0 } = {}) {
     const counts = new Map();
     for (const row of memberRows) counts.set(row.device_id, (counts.get(row.device_id) || 0) + 1);
     return paged((data || []).map((row) => ({ ...row, member_count: counts.get(row.device_id) || 0 })), count, window.page);
-  });
+  }));
 }
 
 export function getDevice(deviceId) {
@@ -351,12 +395,181 @@ export function renameDevice(deviceId, name) {
     if (next.length > 80) throw new Error('INVALID_NAME');
     const { data, error } = await client.from('devices').update({ name: next || null }).eq('device_id', deviceId).select('device_id, name').single();
     if (error) throw error;
+    wroteAdmin();
+    invalidateReadCache('device');
     return data;
   });
 }
 
-export function listStarters({ query = '', archived = 'active', page = 0 } = {}) {
+function parseBound(value) {
+  const time = Date.parse(value || '');
+  return Number.isFinite(time) ? time : NaN;
+}
+
+function rangesOverlap(fromA, toA, fromB, toB) {
+  return Number.isFinite(fromA) && Number.isFinite(fromB) && toA > fromB && toB > fromA;
+}
+
+async function listAdminMeasurements(client, deviceId, { from, to }) {
+  const rows = [];
+  let truncated = false;
+  let page = 0;
+  for (; page < MEASUREMENT_MAX_PAGES; page += 1) {
+    let query = client
+      .from('device_measurements')
+      .select(MEASUREMENT_FIELDS)
+      .eq('device_id', deviceId)
+      .order('recorded_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(page * MEASUREMENT_PAGE, page * MEASUREMENT_PAGE + MEASUREMENT_PAGE - 1);
+    if (from) query = query.gte('recorded_at', from);
+    if (to) query = query.lte('recorded_at', to);
+    const { data, error } = await query;
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < MEASUREMENT_PAGE) break;
+  }
+  truncated = page >= MEASUREMENT_MAX_PAGES;
+  return { rows, incomplete: truncated };
+}
+
+async function deviceRoundsForRange(client, deviceId, links, { fromMs, toMs }) {
+  const starterIds = [...new Set((links || []).map((row) => row.starter_id).filter(Boolean))];
+  if (!starterIds.length || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || !(toMs > fromMs)) return [];
+
+  // 往前多取一段，避免「开在区间前、结束落在区间内」的轮次被漏掉。
+  const lookback = new Date(fromMs - 60 * 24 * 60 * 60 * 1000).toISOString();
+  const toIso = new Date(toMs).toISOString();
+  const feedingsResult = await client
+    .from('care_records')
+    .select('id, user_id, starter_id, occurred_at, ratio, kind, input')
+    .eq('kind', 'feeding')
+    .in('starter_id', starterIds)
+    .gte('occurred_at', lookback)
+    .lte('occurred_at', toIso)
+    .order('occurred_at', { ascending: true })
+    .limit(1000);
+  if (feedingsResult.error) throw feedingsResult.error;
+  const feedings = (feedingsResult.data || []).map((row) => ({ ...row, kind: 'feeding' }));
+  if (!feedings.length) return [];
+
+  const feedingIds = feedings.map((row) => row.id);
+  const closuresResult = await client
+    .from('fermentation_window_closures')
+    .select('id, starter_id, feeding_id, ended_at, reason, detail')
+    .in('feeding_id', feedingIds)
+    .limit(1000);
+  if (closuresResult.error) throw closuresResult.error;
+  const closures = closuresResult.data || [];
+  const closureByFeeding = new Map(closures.map((row) => [row.feeding_id, row]));
+
+  const profiles = await profilesByIds(client, feedings.map((row) => row.user_id));
+  const starters = await startersByIds(client, starterIds);
+  const now = Math.min(toMs, Date.now());
+  const rounds = [];
+
+  for (const starterId of starterIds) {
+    const starterFeedings = feedings
+      .filter((row) => row.starter_id === starterId)
+      .sort((a, b) => parseBound(a.occurred_at) - parseBound(b.occurred_at));
+    starterFeedings.forEach((feeding, index) => {
+      const closure = closureByFeeding.get(feeding.id) || null;
+      const windows = roundDeviceWindows(links, {
+        feeding,
+        feedings,
+        nextFeedingAt: starterFeedings[index + 1]?.occurred_at,
+        windowEndedAt: closure?.ended_at,
+        now
+      }).filter((window) => window.deviceId === deviceId && rangesOverlap(window.from, window.to, fromMs, toMs));
+      for (const window of windows) {
+        const nextAt = starterFeedings[index + 1]?.occurred_at || null;
+        rounds.push({
+          feeding_id: feeding.id,
+          starter_id: starterId,
+          user_id: feeding.user_id,
+          occurred_at: feeding.occurred_at,
+          ended_at: closure?.ended_at || null,
+          next_feeding_at: nextAt,
+          reason: closure?.reason || null,
+          detail: closure?.detail || null,
+          ratio: feeding.ratio || null,
+          baseline_height_mm: feeding.input?.baseline_height_mm ?? feeding.input?.baselineHeightMm ?? null,
+          window_from: new Date(window.from).toISOString(),
+          window_to: new Date(window.to).toISOString(),
+          profile: profiles.get(feeding.user_id) || null,
+          starter: starters.get(starterId) || null
+        });
+      }
+    });
+  }
+  return rounds.sort((a, b) => parseBound(b.window_from) - parseBound(a.window_from));
+}
+
+// 设备历史：任意日期内的完整采样 + 绑定成员 / 酵种关联窗口 / 落在该设备上的发酵轮次起止。
+export function getDeviceHistory(deviceId, { from, to } = {}) {
   return run(async () => {
+    const client = requireClient();
+    await assertAdmin(client);
+    const id = String(deviceId || '').trim();
+    if (!id) throw new Error('NOT_FOUND');
+    const fromMs = parseBound(from);
+    const toMs = parseBound(to);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || !(toMs > fromMs)) {
+      throw new Error('INVALID_RANGE');
+    }
+    const fromIso = new Date(fromMs).toISOString();
+    const toIso = new Date(toMs).toISOString();
+
+    const [device, members, links, measured] = await Promise.all([
+      client.from('devices').select(DEVICE_FIELDS).eq('device_id', id).maybeSingle(),
+      client.from('device_members').select('device_id, user_id, role, created_at').eq('device_id', id).order('created_at', { ascending: true }),
+      client.from('starter_device_links')
+        .select('id, starter_id, user_id, active_from, active_to, created_at')
+        .eq('device_id', id)
+        .order('active_from', { ascending: false }),
+      listAdminMeasurements(client, id, { from: fromIso, to: toIso })
+    ]);
+    if (device.error) throw device.error;
+    if (!device.data) throw new Error('NOT_FOUND');
+    if (members.error) throw members.error;
+    if (links.error) throw links.error;
+
+    const allLinks = (links.data || []).map((row) => ({ ...row, device_id: id }));
+    const rangeLinks = allLinks.filter((row) => {
+      const start = parseBound(row.active_from);
+      const end = row.active_to == null ? Infinity : parseBound(row.active_to);
+      return rangesOverlap(start, end, fromMs, toMs);
+    });
+    const [profiles, starters, rounds] = await Promise.all([
+      profilesByIds(client, [
+        ...(members.data || []).map((row) => row.user_id),
+        ...allLinks.map((row) => row.user_id)
+      ]),
+      startersByIds(client, allLinks.map((row) => row.starter_id)),
+      deviceRoundsForRange(client, id, allLinks, { fromMs, toMs })
+    ]);
+
+    const rows = measured.rows;
+    return {
+      device: device.data,
+      from: fromIso,
+      to: toIso,
+      incomplete: measured.incomplete,
+      members: (members.data || []).map((row) => ({ ...row, profile: profiles.get(row.user_id) || null })),
+      links: rangeLinks.map((row) => ({
+        ...row,
+        profile: profiles.get(row.user_id) || null,
+        starter: starters.get(row.starter_id) || null
+      })),
+      rounds,
+      measurements: rows,
+      chartRows: pickLatestPerBucket(rows, 'asc')
+    };
+  });
+}
+
+export function listStarters({ query = '', archived = 'active', page = 0 } = {}) {
+  return cachedAdmin(adminParts.starters({ query, archived, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -386,11 +599,11 @@ export function listStarters({ query = '', archived = 'active', page = 0 } = {})
       const link = linkByStarter.get(row.id);
       return { ...row, profile: profiles.get(row.user_id) || null, device: link ? devices.get(link.device_id) || { device_id: link.device_id } : null };
     }), count, window.page);
-  });
+  }));
 }
 
 export function listDiagnoses({ query = '', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.diagnoses({ query, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -413,11 +626,11 @@ export function listDiagnoses({ query = '', page = 0 } = {}) {
       profile: profiles.get(row.user_id) || null,
       starter: starters.get(row.starter_id) || null
     })), count, window.page);
-  });
+  }));
 }
 
 export function listFeedback({ query = '', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.feedback({ query, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -433,11 +646,11 @@ export function listFeedback({ query = '', page = 0 } = {}) {
     if (error) throw error;
     const profiles = await profilesByIds(client, (data || []).map((row) => row.user_id));
     return paged((data || []).map((row) => ({ ...row, profile: profiles.get(row.user_id) || null })), count, window.page);
-  });
+  }));
 }
 
 export function listWelcomeInquiries({ query = '', page = 0 } = {}) {
-  return run(async () => {
+  return cachedAdmin(adminParts.inquiries({ query, page }), () => run(async () => {
     const client = requireClient();
     await assertAdmin(client);
     const window = pageWindow(page);
@@ -447,7 +660,7 @@ export function listWelcomeInquiries({ query = '', page = 0 } = {}) {
     const { data, error, count } = await request.order('created_at', { ascending: false }).range(window.from, window.to);
     if (error) throw error;
     return paged(data, count, window.page);
-  });
+  }));
 }
 
 const ANALYTICS_FIELDS = 'id, user_id, event_name, session_id, page, properties, occurred_at';

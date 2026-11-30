@@ -302,7 +302,7 @@ async function starterSheetHarness({ query = {}, deviceId = 'd1' } = {}) {
       }
     },
     '../../lib/link-change.js': linkChange,
-    '../../lib/read-cache.js': { invalidateReadCache() {} },
+    '../../lib/read-cache.js': { invalidateReadCache() {}, refreshReadCache() {}, peekReadCache() { return undefined; }, readCacheKey: (parts) => parts.join(':') },
     '../../services/starter-device.service.js': {
       listStarterDeviceLinks: async () => state.links.slice(),
       linkStarterDevice: async (args) => {

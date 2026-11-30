@@ -1,9 +1,12 @@
 <script setup>
 import { onMounted, ref, watch } from 'vue';
+import { useRouter } from 'vue-router';
 import AdminDrawer from '../../components/admin/AdminDrawer.vue';
 import AdminPager from '../../components/admin/AdminPager.vue';
 import { ADMIN_PAGE_SIZE, PRESENCE_LABEL, devicePresence, formatAdminTime, memberRoleLabel, personLabel } from '../../lib/admin-access.js';
-import { getDevice, listDevices, renameDevice } from '../../services/admin.service.js';
+import { getDevice, listDevices, peekAdminList, renameDevice } from '../../services/admin.service.js';
+
+const router = useRouter();
 
 const query = ref('');
 const presence = ref('all');
@@ -20,16 +23,26 @@ const nameDraft = ref('');
 const saving = ref(false);
 let timer;
 
+function showCached(args) {
+  const cached = peekAdminList('devices', args);
+  if (!cached || !Array.isArray(cached.rows)) { rows.value = []; loading.value = true; return; }
+  rows.value = cached.rows;
+  total.value = cached.total;
+  page.value = cached.page;
+  loading.value = false;
+}
 async function load() {
-  loading.value = true;
   error.value = '';
+  const args = { query: query.value, presence: presence.value, page: page.value };
+  showCached(args);
   try {
-    const result = await listDevices({ query: query.value, presence: presence.value, page: page.value });
+    const result = await listDevices(args);
     rows.value = result.rows;
     total.value = result.total;
     page.value = result.page;
+    error.value = '';
   } catch (cause) {
-    error.value = cause.message;
+    if (!rows.value.length) error.value = cause.message;
   } finally {
     loading.value = false;
   }
@@ -71,12 +84,16 @@ async function saveName() {
 function metric(value, unit) {
   return value == null || value === '' ? '—' : `${value} ${unit}`;
 }
+function openHistory(deviceId) {
+  if (!deviceId) return;
+  router.push({ name: 'admin-device-history', params: { deviceId } });
+}
 onMounted(load);
 </script>
 
 <template>
   <section>
-    <p class="admin-lead">设备由出厂登记。这里查看在线状态、绑定和最近一次采样，并可以修改设备名称。上传密钥不会显示。</p>
+    <p class="admin-lead">设备由出厂登记。这里查看在线状态、绑定和最近一次采样，并可以修改设备名称。需要任意日期的完整曲线与明细时，从详情进入历史数据。上传密钥不会显示。</p>
     <div class="admin-toolbar">
       <input v-model="query" type="search" placeholder="搜索设备编号或名称" aria-label="搜索设备" @input="search">
       <select v-model="presence" aria-label="连接状态">
@@ -86,8 +103,8 @@ onMounted(load);
         <option value="never">从未同步</option>
       </select>
     </div>
-    <p v-if="loading" class="admin-note" role="status">正在读取设备…</p>
-    <p v-else-if="error" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
+    <p v-if="loading && !rows.length" class="admin-note" role="status">正在读取设备…</p>
+    <p v-else-if="error && !rows.length" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
     <p v-else-if="!rows.length" class="admin-note">没有符合条件的设备。</p>
     <div v-else class="admin-table-wrap">
       <table class="admin-table">
@@ -99,7 +116,10 @@ onMounted(load);
             <td><span class="admin-badge" :class="{ 'is-live': devicePresence(row.last_seen_at) === 'online', 'is-muted': devicePresence(row.last_seen_at) !== 'online' }">{{ PRESENCE_LABEL[devicePresence(row.last_seen_at)] }}</span></td>
             <td>{{ row.member_count }}</td>
             <td>{{ formatAdminTime(row.last_seen_at) }}</td>
-            <td><button type="button" class="admin-row-action" @click="openDevice(row)">查看</button></td>
+            <td>
+              <button type="button" class="admin-row-action" @click="openDevice(row)">查看</button>
+              <button type="button" class="admin-row-action" @click="openHistory(row.device_id)">历史</button>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -122,7 +142,10 @@ onMounted(load);
         <form class="admin-form" @submit.prevent="saveName">
           <label class="admin-field"><span>设备名称</span><input v-model="nameDraft" type="text" maxlength="80"></label>
           <p v-if="detailError" class="m-error" role="alert">{{ detailError }}</p>
-          <div class="admin-actions"><button class="m-primary" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存名称' }}</button></div>
+          <div class="admin-actions">
+            <button class="m-primary" type="submit" :disabled="saving">{{ saving ? '保存中…' : '保存名称' }}</button>
+            <button class="m-secondary" type="button" @click="openHistory(selectedId)">历史数据</button>
+          </div>
         </form>
         <section class="admin-section">
           <h3>最近采样</h3>

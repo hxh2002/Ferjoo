@@ -3,7 +3,7 @@ import { onMounted, ref, watch } from 'vue';
 import AdminDrawer from '../../components/admin/AdminDrawer.vue';
 import AdminPager from '../../components/admin/AdminPager.vue';
 import { ADMIN_PAGE_SIZE, formatAdminTime, personLabel } from '../../lib/admin-access.js';
-import { listDiagnoses, listFeedback, listStarters, listWelcomeInquiries } from '../../services/admin.service.js';
+import { listDiagnoses, listFeedback, listStarters, listWelcomeInquiries, peekAdminList } from '../../services/admin.service.js';
 
 const mode = ref('starters');
 const query = ref('');
@@ -16,9 +16,18 @@ const error = ref('');
 const selected = ref(null);
 let timer;
 
+function showCached(kind, args) {
+  const cached = peekAdminList(kind, args);
+  if (!cached || !Array.isArray(cached.rows)) { rows.value = []; loading.value = true; return; }
+  rows.value = cached.rows;
+  total.value = cached.total;
+  page.value = cached.page;
+  loading.value = false;
+}
 async function load() {
-  loading.value = true;
   error.value = '';
+  const kind = mode.value === 'starters' ? 'starters' : mode.value === 'diagnoses' ? 'diagnoses' : mode.value === 'inquiries' ? 'inquiries' : 'feedback';
+  showCached(kind, { query: query.value, archived: archived.value, page: page.value });
   try {
     const result = mode.value === 'starters'
       ? await listStarters({ query: query.value, archived: archived.value, page: page.value })
@@ -30,8 +39,9 @@ async function load() {
     rows.value = result.rows;
     total.value = result.total;
     page.value = result.page;
+    error.value = '';
   } catch (cause) {
-    error.value = cause.message;
+    if (!rows.value.length) error.value = cause.message;
   } finally {
     loading.value = false;
   }
@@ -81,8 +91,8 @@ onMounted(load);
         <option value="all">全部</option>
       </select>
     </div>
-    <p v-if="loading" class="admin-note" role="status">正在读取…</p>
-    <p v-else-if="error" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
+    <p v-if="loading && !rows.length" class="admin-note" role="status">正在读取…</p>
+    <p v-else-if="error && !rows.length" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
     <p v-else-if="!rows.length" class="admin-note">{{ emptyCopy() }}</p>
     <div v-else-if="mode === 'starters'" class="admin-table-wrap">
       <table class="admin-table">

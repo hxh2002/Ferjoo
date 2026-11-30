@@ -3,7 +3,7 @@ import { onMounted, ref, watch } from 'vue';
 import AdminDrawer from '../../components/admin/AdminDrawer.vue';
 import AdminPager from '../../components/admin/AdminPager.vue';
 import { ADMIN_PAGE_SIZE, formatAdminTime, memberRoleLabel, personLabel } from '../../lib/admin-access.js';
-import { listBindings, listStarterLinks } from '../../services/admin.service.js';
+import { listBindings, listStarterLinks, peekAdminList } from '../../services/admin.service.js';
 
 const mode = ref('members');
 const query = ref('');
@@ -16,18 +16,29 @@ const error = ref('');
 const selected = ref(null);
 let timer;
 
+function showCached(kind, args) {
+  const cached = peekAdminList(kind, args);
+  if (!cached || !Array.isArray(cached.rows)) { rows.value = []; loading.value = true; return; }
+  rows.value = cached.rows;
+  total.value = cached.total;
+  page.value = cached.page;
+  loading.value = false;
+}
 async function load() {
-  loading.value = true;
   error.value = '';
+  const members = mode.value === 'members';
+  const args = { query: query.value, page: page.value, active: active.value };
+  showCached(members ? 'bindings' : 'starterLinks', args);
   try {
-    const result = mode.value === 'members'
-      ? await listBindings({ query: query.value, page: page.value })
-      : await listStarterLinks({ query: query.value, active: active.value, page: page.value });
+    const result = members
+      ? await listBindings(args)
+      : await listStarterLinks(args);
     rows.value = result.rows;
     total.value = result.total;
     page.value = result.page;
+    error.value = '';
   } catch (cause) {
-    error.value = cause.message;
+    if (!rows.value.length) error.value = cause.message;
   } finally {
     loading.value = false;
   }
@@ -56,8 +67,8 @@ onMounted(load);
         <option value="all">全部</option>
       </select>
     </div>
-    <p v-if="loading" class="admin-note" role="status">正在读取绑定…</p>
-    <p v-else-if="error" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
+    <p v-if="loading && !rows.length" class="admin-note" role="status">正在读取绑定…</p>
+    <p v-else-if="error && !rows.length" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
     <p v-else-if="!rows.length" class="admin-note">没有符合条件的绑定。</p>
     <div v-else-if="mode === 'members'" class="admin-table-wrap">
       <table class="admin-table">

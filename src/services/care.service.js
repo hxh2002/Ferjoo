@@ -94,7 +94,7 @@ export function listStarters({ userId, includeArchived = false } = {}) {
     return (data || []).map(({ id, name, created_at, archived_at }) => ({
       id, name, created_at, archived: !!archived_at, archived_at: archived_at ?? null
     }));
-  }), { ttl: READ_TTL.starter });
+  }), { ttl: READ_TTL.starter, persist: true });
 }
 
 // 归档（软删除）：starters 永远没有 delete 授权，物理删除会级联清空 care_records / feed_events /

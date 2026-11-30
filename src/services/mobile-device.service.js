@@ -206,8 +206,8 @@ export async function mobileDeviceService() {
     // 设备信息与当天曲线在一段时间内不会变化，页面之间共享同一份读取结果。
     service = {
       ...base,
-      listDevices: (userId) => cachedRead(readCacheKey(['device', 'list', userId]), () => base.listDevices(userId), { ttl: READ_TTL.device }),
-      getDevice: (deviceId, userId) => cachedRead(readCacheKey(['device', 'one', deviceId, userId]), () => base.getDevice(deviceId, userId), { ttl: READ_TTL.device }),
+      listDevices: (userId) => cachedRead(readCacheKey(['device', 'list', userId]), () => base.listDevices(userId), { ttl: READ_TTL.device, persist: true }),
+      getDevice: (deviceId, userId) => cachedRead(readCacheKey(['device', 'one', deviceId, userId]), () => base.getDevice(deviceId, userId), { ttl: READ_TTL.device, persist: true }),
       latest: (deviceId) => cachedRead(readCacheKey(['device', 'latest', deviceId]), () => base.latest(deviceId), { ttl: READ_TTL.records }),
       // 带 onPage 的渐进渲染必须实时返回，不能复用旧结果。
       range: (deviceId, options = {}) => options.onPage

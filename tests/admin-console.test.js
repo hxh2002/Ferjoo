@@ -63,6 +63,7 @@ assert.match(adminErrorMessage({ code: 'PGRST202', message: 'admin_overview' }),
 assert.match(adminErrorMessage({ message: 'FORBIDDEN' }), /没有执行这个操作的权限/);
 assert.match(adminErrorMessage({ message: 'CANNOT_CHANGE_SUPER_ADMIN' }), /首位管理员/);
 assert.match(adminErrorMessage({ message: 'EMAIL_TAKEN' }), /已经注册/);
+assert.match(adminErrorMessage({ message: 'INVALID_RANGE' }), /起止时间/);
 assert.match(adminErrorMessage({ code: 'PGRST205', message: "Could not find the table 'public.welcome_inquiries'" }), /034_welcome_inquiries/);
 
 assert.deepEqual(desktopNavItems.map((item) => item.label), ['设备', '日记', '酵种医生', '诊断记录', '记录喂养', '设备绑定', '我的']);
@@ -79,6 +80,8 @@ assert.match(router, /name: 'admin-users'/);
 assert.match(router, /name: 'admin-bindings'/);
 assert.match(router, /name: 'admin-rounds'/);
 assert.match(router, /name: 'admin-devices'/);
+assert.match(router, /name: 'admin-device-history'/);
+assert.match(router, /devices\/:deviceId\/history/);
 assert.match(router, /name: 'admin-care'/);
 assert.match(router, /name: 'admin-analytics'/);
 const nav = read('src/components/DesktopNav.vue');
@@ -125,6 +128,7 @@ for (const file of [
   'src/views/admin/AdminBindings.vue',
   'src/views/admin/AdminRounds.vue',
   'src/views/admin/AdminDevices.vue',
+  'src/views/admin/AdminDeviceHistory.vue',
   'src/views/admin/AdminCare.vue',
   'src/views/admin/AdminAnalytics.vue',
   'src/components/admin/AdminDrawer.vue',
@@ -142,9 +146,18 @@ assert.match(service, /admin_create_account/);
 assert.match(service, /is_super_admin/);
 assert.match(service, /listAnalyticsEvents/);
 assert.match(service, /loadAnalyticsSummary/);
+assert.match(service, /getDeviceHistory/);
+assert.match(service, /from\('device_measurements'\)/);
+assert.match(service, /roundDeviceWindows/);
 assert.match(service, /from\('analytics_events'\)/);
 assert.match(service, /from\('welcome_inquiries'\)\.select\('id, kind, email, name, message, created_at'/);
 assert.match(service, /email\.ilike\.%\$\{term\}%,name\.ilike\.%\$\{term\}%,message\.ilike\.%\$\{term\}%/);
+assert.match(read('src/views/admin/AdminDevices.vue'), /admin-device-history/);
+assert.match(read('src/views/admin/AdminDevices.vue'), /历史数据/);
+assert.match(read('src/views/admin/AdminDeviceHistory.vue'), /getDeviceHistory/);
+assert.match(read('src/views/admin/AdminDeviceHistory.vue'), /SeriesChart/);
+assert.match(read('src/views/admin/AdminDeviceHistory.vue'), /完整采样表/);
+assert.match(read('src/assets/admin.css'), /admin-history-layout/);
 const care = read('src/views/admin/AdminCare.vue');
 assert.match(care, /listWelcomeInquiries\(\{ query: query\.value, page: page\.value \}\)/);
 assert.match(care, />网站留言</);

@@ -1,6 +1,6 @@
 <script setup>
 import { onMounted, ref } from 'vue';
-import { fetchOverview } from '../../services/admin.service.js';
+import { fetchOverview, peekAdminList } from '../../services/admin.service.js';
 
 const loading = ref(true);
 const error = ref('');
@@ -16,10 +16,12 @@ const cards = [
 ];
 
 async function load() {
-  loading.value = true;
   error.value = '';
-  try { stats.value = await fetchOverview(); }
-  catch (cause) { error.value = cause.message; }
+  const cached = peekAdminList('overview');
+  if (cached && typeof cached === 'object') { stats.value = cached; loading.value = false; }
+  else loading.value = true;
+  try { stats.value = await fetchOverview(); error.value = ''; }
+  catch (cause) { if (!stats.value) error.value = cause.message; }
   finally { loading.value = false; }
 }
 onMounted(load);
@@ -28,8 +30,8 @@ onMounted(load);
 <template>
   <section>
     <p class="admin-lead">账号、设备、绑定和发酵轮次的当前数量。日常查阅对所有管理员开放。</p>
-    <p v-if="loading" class="admin-note" role="status">正在读取概览…</p>
-    <p v-else-if="error" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
+    <p v-if="loading && !stats" class="admin-note" role="status">正在读取概览…</p>
+    <p v-else-if="error && !stats" class="m-error" role="alert">{{ error }} <button type="button" class="m-secondary" @click="load">重试</button></p>
     <div v-else class="admin-stats">
       <article v-for="card in cards" :key="card.key" class="admin-stat">
         <span>{{ card.label }}</span>

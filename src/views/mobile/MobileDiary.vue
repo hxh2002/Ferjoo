@@ -24,7 +24,7 @@ import {
   recordsDetailTarget, roundState, validLocalDay
 } from '../../lib/mobile-records.js';
 import { readSelectedStarter, rememberSelectedStarter } from '../../lib/mobile-selection.js';
-import { readRevision } from '../../lib/read-cache.js';
+import { peekReadCache, primeReadCache, readCacheKey, readRevision } from '../../lib/read-cache.js';
 import { guestLoginTarget, guestRegisterTarget, isAuthPending, isGuest } from '../../lib/mobile-guest.js';
 
 const route = useRoute();
@@ -159,6 +159,15 @@ const weekStripRef = ref(null);
 const dateGridRef = ref(null);
 let panelAnimation;
 const positionKey = () => JSON.stringify([accountId.value, selectedStarterId.value, selectedDay.value]);
+const diaryKey = () => readCacheKey(['view', 'diary', accountId.value, selectedStarterId.value, selectedDay.value, page.value]);
+function restoreDiary(owner, position) {
+  const saved = peekReadCache(diaryKey(), { stale: true });
+  if (!saved || saved.owner !== owner || saved.position !== position || !saved.model) return;
+  if (Array.isArray(saved.starters)) starters.value = saved.starters;
+  model.value = saved.model;
+  hasMore.value = !!saved.hasMore;
+  loadedPosition = position;
+}
 
 function returnTo() {
   const value = { from: selectedDay.value, to: selectedDay.value, page: String(page.value), scroll: String(Math.round(scrollY.value)) };
@@ -296,6 +305,11 @@ async function load() {
   const starterId = selectedStarterId.value;
   const current = () => !disposed && token === generation && owner === accountId.value && day === selectedDay.value && currentPage === page.value && starterId === selectedStarterId.value && onRecordsPage();
   const position = positionKey();
+  if (owner && !(model.value && loadedPosition === position)) restoreDiary(owner, position);
+  if (!starters.value.length && owner) {
+    const names = peekReadCache(readCacheKey(['care', 'starters', owner, 'active']), { stale: true });
+    if (Array.isArray(names)) starters.value = names;
+  }
   const keep = !!model.value && loadedPosition === position;
   if (!keep) { model.value = null; hasMore.value = false; }
   error.value = ''; notice.value = ''; loading.value = false;
@@ -326,6 +340,7 @@ async function load() {
     }
     loadedPosition = position;
     loadedRevision = readRevision();
+    primeReadCache(diaryKey(), { owner, position, starters: starters.value, model: model.value, hasMore: hasMore.value }, { persist: true });
     notice.value = [...new Set([...(context?.notices || []), ...(devices?.notices || [])])].join(' ');
   } catch (cause) {
     if (current()) error.value = cause?.message || '记录读取失败，请稍后重试。';
@@ -501,7 +516,14 @@ function trackScroll() {
 }
 
 watch(accountId, (owner, previous) => {
-  if (previous) { listPositions.clear(); loader.clear(); }
+  if (!previous || previous === owner) return;
+  listPositions.clear();
+  loader.clear();
+  starters.value = [];
+  model.value = null;
+  hasMore.value = false;
+  marks.value = {};
+  loadedPosition = '';
 }, { immediate: true, flush: 'sync' });
 watch([accountId, selectedDay, page, selectedStarterId], load, { immediate: true });
 watch([accountId, selectedStarterId, visibleMarkRange], () => { void loadMarks(); }, { immediate: true });
@@ -612,7 +634,7 @@ onUnmounted(() => {
         <p v-if="error" class="m-error" role="alert">{{ error }}</p>
         <p v-if="notice" class="m-muted" role="status">{{ notice }}</p>
         <p v-if="marksNotice" class="m-muted" role="status">{{ marksNotice }}</p>
-        <template v-if="!error && model">
+        <template v-if="model">
           <section v-if="roundCards.length" class="record-group round-group">
             <RouterLink v-for="item in roundCards" :key="item.id" class="feed-card" :to="item.to" :title="item.titleTip">
               <span class="feed-card-head">

@@ -55,8 +55,11 @@ export async function signOut() {
 export async function getCurrentSession() {
   if (!hasSupabaseConfig || !supabase) return null;
   const { data, error } = await supabase.auth.getSession();
-  if (error) throw error;
-  return data.session;
+  // 刷新失败且没有可用会话时返回 null，让路由继续走到登录页，而不是让守卫一直挂起。
+  // 会话还在（令牌尚未真正过期）时照常返回，瞬时网络错误不会逼用户重登。
+  if (data?.session) return data.session;
+  if (error) return null;
+  return null;
 }
 
 export async function getProfile(userId) {

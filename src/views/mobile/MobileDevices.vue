@@ -5,7 +5,7 @@ import { useAuth } from '../../composables/useAuth.js';
 import { archiveStarter, createStarter, listStarters } from '../../services/care.service.js';
 import { LOCAL_LINK_NOTICE } from '../../lib/link-change.js';
 import { linkStarterDevice, listStarterDeviceLinks } from '../../services/starter-device.service.js';
-import { invalidateReadCache } from '../../lib/read-cache.js';
+import { invalidateReadCache, peekReadCache, readCacheKey, refreshReadCache } from '../../lib/read-cache.js';
 import MConfirmDialog from '../../components/mobile/MConfirmDialog.vue';
 import MSheet from '../../components/mobile/MSheet.vue';
 import MToast from '../../components/mobile/MToast.vue';
@@ -82,10 +82,25 @@ const manager = computed(() => device.value?.my_role === 'owner' || (auth.profil
 const mySystemId = computed(() => auth.profile.value?.id === userId.value ? auth.profile.value?.system_user_id : '');
 function context() { return { version, user: userId.value, device: deviceId.value }; }
 function current(c) { return c.version === version && c.user === userId.value && c.device === deviceId.value; }
+function paintCached(c) {
+  if (!c.user) return;
+  if (c.device) {
+    const saved = peekReadCache(readCacheKey(['device', 'one', c.device, c.user]), { stale: true });
+    if (saved?.device_id === c.device) device.value = saved;
+    const names = peekReadCache(readCacheKey(['care', 'starters', c.user, 'active']), { stale: true });
+    if (Array.isArray(names)) starters.value = names;
+    const links = peekReadCache(readCacheKey(['links', c.user, 'all']), { stale: true });
+    if (Array.isArray(links)) applyLinks(links);
+    return;
+  }
+  const saved = peekReadCache(readCacheKey(['device', 'list', c.user]), { stale: true });
+  if (Array.isArray(saved)) devices.value = saved.map((item) => ({ ...item, quality: item.quality || '质量尚未读取' }));
+}
 async function load() {
   const c = context();
-  loading.value = true;
   error.value = '';
+  paintCached(c);
+  loading.value = c.device ? !device.value : !devices.value.length;
   try {
     const service = await mobileDeviceService();
     if (c.device) {
@@ -220,6 +235,9 @@ function showToast(message, tone = 'success') {
   toast.value = message;
 }
 async function refreshDevice() {
+  refreshReadCache('device');
+  refreshReadCache('care:starters');
+  refreshReadCache('links');
   const scoped = Boolean(deviceId.value);
   const seen = device.value?.last_seen_at || '';
   await load();
