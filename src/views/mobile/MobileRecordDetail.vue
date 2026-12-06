@@ -39,9 +39,17 @@ const returnTo = computed(() => {
   } catch { return fallback; }
 });
 const when = computed(() => record.value ? new Date(record.value.occurred_at).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
-const baseline = computed(() => summary.value?.baselineHeightMm ?? record.value?.input?.baseline_height_mm ?? record.value?.feed_event?.baseline_height_mm ?? null);
-const baselineSource = computed(() => summary.value?.baselineSource ?? record.value?.input?.baseline_source ?? record.value?.feed_event?.baseline_source);
-const baselineSourceText = computed(() => ({ manual: '手工记录', 'sensor-mean': '设备自动', 'sensor-min': '设备自动', device: '设备读取' }[baselineSource.value] || '来源未记录'));
+// 有摘要时只认摘要的基线：旧版 device 基线已被摘要忽略，详情页不能再拿它偷偷算出倍数，
+// 否则首个有效高度迟到时卡片说「起始高度未知」，曲线却仍然画出一条精确倍数。
+const baseline = computed(() => summary.value
+  ? summary.value.baselineHeightMm ?? null
+  : record.value?.input?.baseline_height_mm ?? record.value?.feed_event?.baseline_height_mm ?? null);
+const baselineSource = computed(() => summary.value ? summary.value.baselineSource : record.value?.input?.baseline_source ?? record.value?.feed_event?.baseline_source);
+const baselineSourceText = computed(() => {
+  if (summary.value?.baselineStatus === 'late') return '首个有效高度晚于开喂';
+  if (summary.value?.baselinePending) return '正在采样';
+  return { manual: '手工记录', 'sensor-mean': '设备自动', 'sensor-min': '设备自动', device: '设备读取' }[baselineSource.value] || '来源未记录';
+});
 const currentHeight = computed(() => Number.isFinite(summary.value?.currentHeightMm) ? summary.value.currentHeightMm : null);
 const expansionText = computed(() => formatExpansionMultiple(summary.value?.expansionPercent));
 const endReasonText = computed(() => {
@@ -146,9 +154,12 @@ const hint = computed(() => {
   if (evidence.value.unavailableReason) return evidence.value.unavailableReason;
   if (!value) return '';
   if (value.baselineStatus === 'pending') return '基线计算中…';
+  if (value.baselineStatus === 'late') return '首个有效高度晚于开喂超过 40 分钟，起始高度未知，无法计算膨胀倍数。';
   if (value.baselineStatus === 'insufficient') return '基线采样不足，暂无法计算膨胀倍数。';
-  if (value.coverageStartsLate) return '设备关联晚于本轮喂养开始，起始高度不是真实起点，膨胀倍数仅供参考。';
-  if (value.coverageBroken) return '本轮中间有一段时间设备未关联（换绑空窗期），这段时间的读数未计入。';
+  if (value.coverageStartsLate) return value.baselineSource === 'manual'
+    ? '设备关联晚于本轮喂养开始；已按手工起始高度计算膨胀倍数。'
+    : '设备关联晚于本轮喂养开始，本轮设备覆盖不完整。';
+  if (value.coverageBroken) return '本轮中间有一段时间设备未关联（换绑空窗期），这段时间的读数未计入；已有起始基线不受影响。';
   if (evidence.value.readNotice) return evidence.value.readNotice;
   if (value.heightStale) return '设备数据已中断，膨胀倍数沿用上次读数。';
   if (value.baselineIncomplete) return '基线采样未满，膨胀倍数仅供参考。';

@@ -85,6 +85,8 @@ const jarCaption = computed(() => {
   if (!starterId.value) return '未选择酵种';
   if (!feeding.value) return '还没开始新一轮';
   if (!s?.windowActive) return '本轮已结束';
+  // 首个有效高度迟到时没有可信起点，不能再用「暂无高度数据」暗示设备没读到东西。
+  if (s.baselineStatus === 'late') return '起始高度未知，暂不计算膨胀倍数';
   if (s.baselineHeightMm == null) return s.baselinePending ? '刚喂完，正在记录起始高度' : '暂无高度数据';
   if (s.risePhase === 'fallen') return '已过峰值回落，虚线是峰值高度';
   if (s.risePhase === 'peak') return '到达峰值，开始回落';
@@ -129,7 +131,11 @@ const jarStatus = computed(() => {
   if (!last) return { tone: 'none', label: '暂无数据', detail: '最近 24 小时未收到采样' };
   if (last.sensor_error) return { tone: 'fault', label: '传感器异常', detail: `保留最后有效读数 · 最近更新 ${relative(last.recorded_at)}` };
   if (last.mode && last.mode !== 'fer') return { tone: last.mode === 'sleep' ? 'none' : 'warn', label: last.mode === 'sleep' ? '设备休眠中' : '设备模式异常', detail: `保留最后有效读数 · 最近更新 ${relative(last.recorded_at)}` };
-  if (summary.value?.dataQuality === 'insufficient' || summary.value?.dataQuality === 'partial') return { tone: 'warn', label: '采样不足', detail: `保留最后有效读数 · 最近更新 ${relative(last.recorded_at)}` };
+  const quality = summary.value;
+  // 设备在正常读数：不能把「起始高度未知 / 关联缺口」说成采样不足。
+  if (quality?.baselineStatus === 'late') return { tone: 'warn', label: '起始高度未知', detail: `首个有效高度晚于开喂，暂无法计算膨胀倍数 · 最近更新 ${relative(last.recorded_at)}` };
+  if (quality?.dataQuality === 'insufficient') return { tone: 'warn', label: '采样不足', detail: `保留最后有效读数 · 最近更新 ${relative(last.recorded_at)}` };
+  if (quality?.dataQuality === 'partial') return { tone: 'warn', label: quality.coverageBroken || quality.coverageStartsLate ? '关联不完整' : '基线采样未满', detail: `保留最后有效读数 · 最近更新 ${relative(last.recorded_at)}` };
   const at = Date.parse(last.recorded_at);
   if (Number.isFinite(at) && now.value - at <= FRESH_MS) return { tone: 'ok', label: '设备已连接', detail: `最近更新 ${relative(last.recorded_at)}` };
   return { tone: 'warn', label: '断连', detail: `数据延迟 · 保留最后有效读数 · 最近更新 ${relative(last.recorded_at)}` };

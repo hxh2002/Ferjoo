@@ -88,7 +88,12 @@ export function roundState(summary = {}) {
   }
   if (summary.baselineStatus === 'pending') return { label: '基线计算中', tone: 'pending' };
   if (summary.dataQuality === 'stale') return { label: '数据中断', tone: 'pending' };
-  if (summary.dataQuality === 'insufficient' || summary.dataQuality === 'partial') return { label: '数据不足', tone: 'pending' };
+  if (summary.baselineStatus === 'late') return { label: '起始高度未知', tone: 'pending' };
+  if (summary.coverageStartsLate) return { label: '关联晚于开喂', tone: 'pending' };
+  if (summary.coverageBroken) return { label: '关联有中断', tone: 'pending' };
+  if (summary.baselineIncomplete) return { label: '基线采样未满', tone: 'pending' };
+  if (summary.dataQuality === 'insufficient') return { label: '数据不足', tone: 'pending' };
+  if (summary.dataQuality === 'partial') return { label: '数据不完整', tone: 'pending' };
   return { label: '进行中', tone: 'active' };
 }
 
@@ -334,6 +339,8 @@ export function recordsDayModel({ day, facts = [], context, devices, now = Date.
   const events = facts.map(row => row.kind === 'feeding' ? round(feedings.find(item => item.id === row.id)) : row);
   const continuations = feedings.filter(row => Date.parse(row.occurred_at) < Date.parse(from)).map(round).filter(row => !row.summary.windowClosedAt || Date.parse(row.summary.windowClosedAt) > Date.parse(from));
   return {
+    // 所有派生字段共用同一截点；持久化恢复后不能把旧摘要与新的 Date.now() 混用。
+    asOf: new Date(now).toISOString(),
     events, continuations,
     feedingCount: context ? feedings.filter(row => Date.parse(row.occurred_at) >= Date.parse(from) && Date.parse(row.occurred_at) < Date.parse(to)).length : facts.filter(row => row.kind === 'feeding').length,
     devices: devices?.summaries || []

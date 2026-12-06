@@ -13,6 +13,7 @@ import journalPhone from '../assets/welcome/journal-phone.webp';
 import doctorCard from '../assets/welcome/doctor-card.webp';
 import timingDial from '../assets/welcome/timing-dial.jpg';
 import { submitWelcomeInquiry, welcomeInquiryPayload } from '../services/welcome-inquiry.service.js';
+import { fitScale } from '../lib/artboard-fit.js';
 
 const slides = [
   { id: 'device', label: 'Device', caption: '' },
@@ -38,6 +39,34 @@ const contactDone = ref(false);
 const current = computed(() => slides[index.value]);
 const panel = computed(() => (route.hash === '#stay' ? 'stay' : route.hash === '#contact' ? 'contact' : 'home'));
 let returnFocus = '';
+
+// 画板按设计尺寸绘制，再等比放进可用区域。比例由实测的可用宽高写出，
+// 视口变化（旋转、手机地址栏收起、宽窄屏换画板）都重新量一次。
+const frameEl = ref(null);
+let fitObserver = null;
+function measureArtboard() {
+  const frame = frameEl.value;
+  const box = frame?.parentElement;
+  if (!frame || !box) return;
+  // offsetWidth / offsetHeight 是变换前的布局尺寸，正好等于当前画板尺寸。
+  const scale = fitScale(box.clientWidth, box.clientHeight, frame.offsetWidth, frame.offsetHeight);
+  frame.style.setProperty('--art-scale', String(scale));
+}
+function watchArtboard() {
+  measureArtboard();
+  if (typeof ResizeObserver === 'function') {
+    fitObserver = new ResizeObserver(measureArtboard);
+    if (frameEl.value?.parentElement) fitObserver.observe(frameEl.value.parentElement);
+  }
+  window.addEventListener('resize', measureArtboard);
+  window.visualViewport?.addEventListener('resize', measureArtboard);
+}
+function unwatchArtboard() {
+  fitObserver?.disconnect();
+  fitObserver = null;
+  window.removeEventListener('resize', measureArtboard);
+  window.visualViewport?.removeEventListener('resize', measureArtboard);
+}
 
 const previousTitle = document.title;
 
@@ -161,6 +190,7 @@ onMounted(() => {
   window.addEventListener('wheel', onWheel, { passive: false });
   document.addEventListener('visibilitychange', queueAuto);
   motionQuery.addEventListener('change', onMotionChange);
+  watchArtboard();
   queueAuto();
 });
 onBeforeUnmount(() => {
@@ -171,6 +201,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('wheel', onWheel);
   document.removeEventListener('visibilitychange', queueAuto);
   motionQuery.removeEventListener('change', onMotionChange);
+  unwatchArtboard();
 });
 
 function select(next) {
@@ -284,7 +315,7 @@ function onSwitcherKeydown(event) {
 <template>
   <div class="start" :class="`panel-${panel}`" lang="en">
     <div class="fit">
-    <div class="frame">
+    <div ref="frameEl" class="frame">
     <img class="blob blob-wide" :src="blobs" alt="" />
     <div class="blob-narrow" aria-hidden="true"><img :src="blobs" alt="" /></div>
     <img class="blob blob-stay" :src="blobs" alt="" />
@@ -456,14 +487,26 @@ body { margin: 0; background: #fffaf5; }
   -webkit-font-smoothing: antialiased;
 }
 .start :focus-visible { outline: 2px solid var(--mark); outline-offset: 3px; }
-.fit { display: grid; width: 100%; height: 100%; place-items: center; overflow: hidden; }
+/* 画板小于视口时 flex 也会在两个方向居中。transform 前后的居中偏移因此相互抵消，
+   不会像 grid 的安全居中那样在画板大于视口时从左上角开始并裁掉右下部分。 */
+.fit { display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; overflow: hidden; }
+/* 画板固定一个设计尺寸，再整体等比缩放到视口里；两端只交换画板尺寸，不换排版。
+   scale() 只接受无单位比例，所以比例必须由「长度 ÷ 长度」算出：
+   写成 calc(100vw / 375) 得到的是长度，scale() 会判为非法，整条 transform 被丢弃，
+   画板就退回 1:1 的固定像素，看起来像尺寸被锁死。宽度先存成带单位的变量再相除，才是数字。 */
 .frame {
+  --art-w: 375px;
+  --art-h: 812px;
   position: relative;
-  width: 375px;
-  height: 812px;
+  flex: none;
+  width: var(--art-w);
+  height: var(--art-h);
   overflow: hidden;
   background: #fffaf5;
-  transform: scale(min(calc(100vw / 375), calc(100dvh / 812)));
+  /* --art-scale 由脚本按可用区域实测写入；算式只兜住脚本挂载前的首帧。
+     比例必须是「长度 ÷ 长度」得到的无单位数字：写成 calc(100vw / 375) 得到的是长度，
+     scale() 会判为非法并丢掉整条 transform，画板就退回 1:1 固定像素，看起来像尺寸被锁死。 */
+  transform: scale(var(--art-scale, min(calc(100vw / var(--art-w)), calc(100dvh / var(--art-h)))));
   transform-origin: center;
 }
 
@@ -583,7 +626,8 @@ body { margin: 0; background: #fffaf5; }
 }
 
 @media (min-width: 900px) {
-  .frame { width: 1440px; height: 900px; transform: scale(min(calc(100vw / 1440), calc(100dvh / 900))); }
+  /* 宽屏只换画板尺寸，缩放比例沿用 .frame 的算式。 */
+  .frame { --art-w: 1440px; --art-h: 900px; }
   .blob-wide { display: block; left: 39px; top: 44px; width: 1362px; height: 851px; opacity: .12; transform: scaleX(-1); }
   .blob-narrow { display: none; }
   .blob-stay { display: block; left: 720px; top: 76px; width: 681px; height: 851px; opacity: .18; transform: none; }

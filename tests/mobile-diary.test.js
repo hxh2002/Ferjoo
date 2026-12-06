@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { parse, compileScript, compileTemplate } from '@vue/compiler-sfc';
+import * as Vue from 'vue';
 import { recentRecordDays, validLocalDay, recordDayRange, normalizeRecordsQuery, recordsDetailTarget, recordsDayModel, recordDeviceMetrics, roundState, createRecordsLoader, formalMeasurementDays, markReadRange } from '../src/lib/mobile-records.js';
+import { formatExpansionRatio } from '../src/services/feeding-analysis.service.js';
 
 const source = await readFile(new URL('../src/views/mobile/MobileDiary.vue', import.meta.url), 'utf8');
 const trendSource = await readFile(new URL('../src/views/mobile/MobileTrend.vue', import.meta.url), 'utf8');
@@ -74,6 +76,97 @@ assert.ok(source.indexOf('record-group round-group') < source.indexOf('record-gr
 assert.ok(source.indexOf('record-group day-data-group') < source.indexOf('record-group observation-group'), 'the pill stays where the old group sat');
 assert.match(source, /class="feed-card"/);
 assert.match(source, /metrics: roundMetrics\(item\)/);
+assert.match(source, /<span v-if="item\.hint" class="feed-card-hint">\{\{ item\.hint \}\}<\/span>/, 'the card renders its quality reason');
+
+// 执行真实 MobileDiary setup：卡片倍数只能来自 summary 的可信基线，不能绕过迟到判定重算。
+{
+  const compiledDiary = compileScript(descriptor, { id: 'diary-card-test' });
+  const setupCode = compiledDiary.content.replace(/import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"];?/g, (_, bindings, path) => {
+    if (bindings.trim().startsWith('{')) return `const ${bindings.replace(/\bas\b/g, ':')} = modules[${JSON.stringify(path)}];`;
+    return `const ${bindings.trim()} = modules[${JSON.stringify(path)}];`;
+  }).replace('export default', 'return');
+  const route = Vue.reactive({ name: 'other', query: {} });
+  const noopModule = new Proxy({}, { get: () => () => {} });
+  const modules = new Proxy({
+    vue: { ...Vue, onMounted: () => {}, onActivated: () => {}, onUnmounted: () => {} },
+    'vue-router': { useRoute: () => route, useRouter: () => ({ resolve: ({ path, query }) => ({ fullPath: `${path}?${new URLSearchParams(query)}` }), replace: async () => {} }) },
+    '../../composables/useAuth.js': { useAuth: () => ({ user: Vue.ref(null), init() {} }) },
+    '../../composables/useDesktopLayout.js': { useDesktopLayout: () => ({ isDesktop: Vue.ref(false) }) },
+    '../../services/feeding-analysis.service.js': { formatExpansionRatio },
+    '../../lib/mobile-records.js': await import('../src/lib/mobile-records.js'),
+    '../../lib/read-cache.js': { peekReadCache: () => null, primeReadCache() {}, readCacheKey: (parts) => parts.join(':'), readRevision: () => 0 },
+    '../../lib/mobile-selection.js': { readSelectedStarter: () => '', rememberSelectedStarter() {} },
+    '../../lib/mobile-guest.js': { guestLoginTarget: () => '/login', guestRegisterTarget: () => '/register', isAuthPending: () => false, isGuest: () => true }
+  }, { get: (target, path) => path in target ? target[path] : noopModule });
+  const component = new Function('modules', setupCode)(modules);
+  const scope = Vue.effectScope();
+  const page = Vue.proxyRefs(scope.run(() => component.setup({}, { expose() {} })));
+  const at = (minutes) => new Date(Date.UTC(2026, 11, 4, 5, 30) + minutes * 60000).toISOString();
+  const feed = { id: 'late-feed', kind: 'feeding', starter_id: 's1', occurred_at: at(0), ratio: '1:2:2', input: {} };
+  const link = { starter_id: 's1', device_id: 'd1', active_from: at(-1), active_to: null };
+  // 真实 13:30 案例：13:33 / 13:43 / 13:53 / 14:03 / 14:13 的首五个有效高度均值 51.42mm。
+  const heights = [51.1, 50.7, 51.4, 49.6, 54.3, 70.1];
+  const samples = heights.map((height_mm, index) => ({ starter_id: 's1', device_id: 'd1', recorded_at: at(index < 5 ? 3 + index * 10 : 135), mode: 'fer', sensor_error: false, height_mm, temperature_c: 27, humidity_percent: 90 }));
+  const dayModel = (rows, now, input = {}, links = [link]) => recordsDayModel({
+    day: '2026-12-04', facts: [{ ...feed, input }], now: Date.parse(now),
+    context: { feedings: [{ ...feed, input }], closures: [], closuresComplete: true, notices: [] },
+    devices: { links, samples: rows, summaries: [{ id: 'day-device', device_id: 'd1', samples: rows, partial: false }] }
+  });
+  page.model = dayModel(samples, at(135));
+  await Vue.nextTick();
+  assert.equal(page.roundCards.length, 1);
+  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'healthy card uses the established 51.42mm baseline');
+  assert.equal(page.roundCards[0].metrics.temp, '27°C');
+  assert.equal(page.roundCards[0].metrics.humidity, '90%');
+  assert.equal(page.roundCards[0].state, '进行中');
+  assert.equal(page.roundCards[0].hint, '');
+  const expectedLateDuration = page.roundCards[0].durationLabel;
+  const actualNow = Date.now(); const restoreNow = page.model.asOf;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(page.roundCards[0].durationLabel, expectedLateDuration, 'restored snapshot duration stays at the summary cutoff instead of wall clock');
+  assert.equal(Date.parse(restoreNow) <= actualNow, true);
+
+  const lateSamples = [56.8, 61.4, 61.7, 62.8, 66.8, 70.1].map((height_mm, index) => ({ ...samples[index], recorded_at: at(65 + index * 14) }));
+  page.model = dayModel(lateSamples, at(139));
+  await Vue.nextTick();
+  assert.equal(page.roundCards[0].metrics.peak, '—', 'late first valid heights cannot bypass baseline validity on the card');
+  assert.equal(page.roundCards[0].state, '起始高度未知');
+  assert.match(page.roundCards[0].hint, /起始高度未知，无法计算膨胀倍数/);
+  assert.equal(page.roundCards[0].metrics.temp, '27°C', 'environment metrics survive a missing baseline');
+  assert.equal(page.roundCards[0].metrics.humidity, '90%');
+  assert.equal(page.roundCards[0].expansion, null);
+  assert.equal(page.roundCards[0].peakExpansion, null);
+
+  page.model = dayModel(lateSamples, at(139), { baseline_source: 'manual', baseline_height_mm: 51.42 });
+  await Vue.nextTick();
+  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'a valid manual baseline survives late association');
+  assert.equal(page.roundCards[0].state, '进行中', 'the late link starts before feeding; the delayed cadence alone is not a link gap');
+  assert.doesNotMatch(page.roundCards[0].hint, /关联有中断/);
+  assert.doesNotMatch(page.roundCards[0].hint, /起始高度未知/, 'a manual baseline is a real starting height, not an unknown one');
+
+  // 手工基线 + 关联晚于开喂：卡片照算倍数，但徽章与原因必须照实说覆盖不完整。
+  const lateLinks = [{ ...link, active_from: at(55) }];
+  page.model = dayModel(lateSamples, at(139), { baseline_source: 'manual', baseline_height_mm: 51.42 }, lateLinks);
+  await Vue.nextTick();
+  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'the manual ratio still comes from the summary');
+  assert.equal(page.roundCards[0].state, '关联晚于开喂');
+  assert.match(page.roundCards[0].hint, /关联晚于开喂/);
+
+  // 中途断档：基线不动，倍数照算，徽章说明中断而不是「起始高度未知」。
+  const gapLinks = [{ ...link, active_to: at(52) }, { ...link, active_from: at(95) }];
+  const gapRows = [51.1, 50.7, 51.4, 49.6, 54.3].map((height_mm, index) => ({ ...samples[index], recorded_at: at(3 + index * 10) }))
+    .concat([{ ...samples[5], recorded_at: at(100) }]);
+  page.model = dayModel(gapRows, at(105), {}, gapLinks);
+  await Vue.nextTick();
+  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'a mid-round gap keeps the frozen baseline and the ratio');
+  assert.equal(page.roundCards[0].state, '关联有中断');
+  assert.match(page.roundCards[0].hint, /关联有中断/);
+  assert.doesNotMatch(page.roundCards[0].hint, /起始高度未知/);
+
+  // 读缓存恢复：旧快照没有 asOf 时不能拿来配当前时钟。
+  assert.match(source, /!saved\.model\?\.asOf/, 'snapshots without a cutoff are re-read instead of rendered against wall clock');
+  scope.stop();
+}
 // 结束时间留在独立字段，标题和链接都不能误用路由对象 to。
 assert.match(source, /toLabel: closed \? range\.to : '现在'/);
 assert.match(source, /:to="item\.to"/);
@@ -98,6 +191,12 @@ assert.deepEqual(roundState({ windowStatus: 'closed', windowEndReason: 'manual' 
 assert.deepEqual(roundState({ windowStatus: 'closed', windowEndReason: 'auto' }), { label: '自动结束', tone: 'closed' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', baselineStatus: 'pending' }), { label: '基线计算中', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'stale' }), { label: '数据中断', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'insufficient' }), { label: '数据不足', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', baselineStatus: 'late' }), { label: '起始高度未知', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', baselineSource: 'manual', coverageStartsLate: true }), { label: '关联晚于开喂', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', coverageBroken: true }), { label: '关联有中断', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', baselineIncomplete: true }), { label: '基线采样未满', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial' }), { label: '数据不完整', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', baselineStatus: 'established', dataQuality: 'complete' }), { label: '进行中', tone: 'active' });
 // 离开记录页后 query 必然变化；读取与规范化都必须限定在本页，否则会把详情页或今日页顶回列表。
 assert.match(source, /onRecordsPage/);

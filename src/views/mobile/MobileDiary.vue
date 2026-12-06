@@ -15,7 +15,7 @@ import doctorChevron from '../../assets/icons/diary-chevron.svg';
 import calendarIcon from '../../assets/icons/diary-calendar.svg';
 
 import { listStarterDeviceLinks } from '../../services/starter-device.service.js';
-import { expansionMultipleFrom, formatExpansionRatio } from '../../services/feeding-analysis.service.js';
+import { formatExpansionRatio } from '../../services/feeding-analysis.service.js';
 import { trackEvent } from '../../services/analytics.service.js';
 import { mobileDeviceService } from '../../services/mobile-device.service.js';
 import { loadWindowClosures, persistAutoClosure } from '../../services/fermentation-window.service.js';
@@ -34,6 +34,7 @@ defineOptions({ name: 'MobileDiary' });
 
 const starters = ref([]);
 const model = ref(null);
+const restoredSnapshot = ref(false);
 const marks = ref({});
 const loading = ref(false);
 const error = ref('');
@@ -162,9 +163,11 @@ const positionKey = () => JSON.stringify([accountId.value, selectedStarterId.val
 const diaryKey = () => readCacheKey(['view', 'diary', accountId.value, selectedStarterId.value, selectedDay.value, page.value]);
 function restoreDiary(owner, position) {
   const saved = peekReadCache(diaryKey(), { stale: true });
-  if (!saved || saved.owner !== owner || saved.position !== position || !saved.model) return;
+  // 旧版快照没有统一时间截点，宁可重新读取，也不把旧采样配当前时钟展示。
+  if (!saved || saved.owner !== owner || saved.position !== position || !saved.model?.asOf) return;
   if (Array.isArray(saved.starters)) starters.value = saved.starters;
   model.value = saved.model;
+  restoredSnapshot.value = true;
   hasMore.value = !!saved.hasMore;
   loadedPosition = position;
 }
@@ -192,9 +195,8 @@ function roundItem(row, carried, now) {
   const to = Date.parse(summary.windowClosedAt || (closed ? summary.windowTo : new Date(now).toISOString())) || now;
   const range = rangeText(from, to);
   const state = roundState(summary);
-  const baseline = Number(summary.baselineHeightMm);
-  const current = Number(summary.currentHeightMm);
   const expansion = summary.expansionPercent == null ? null : Number(summary.expansionPercent);
+  const peakExpansion = summary.peakExpansionPercent == null ? null : Number(summary.peakExpansionPercent);
   return {
     id: `round:${row.id}`, kind: 'round', at: from, atEnd: to,
     from: range.from,
@@ -203,14 +205,15 @@ function roundItem(row, carried, now) {
     titleTip: range.title,
     sub: [carried ? '跨日' : '', `比例 ${ratioText(row.ratio)}`, `${closed ? '历时' : '发酵'} ${durationText(from, to)}`].filter(Boolean).join(' · '),
     expansion: expansion != null && Number.isFinite(expansion) ? expansion : null,
+    peakExpansion: peakExpansion != null && Number.isFinite(peakExpansion) ? peakExpansion : null,
     meanTemp: summary.meanTempC == null || !Number.isFinite(Number(summary.meanTempC)) ? null : Number(summary.meanTempC),
+    meanHumidity: summary.meanHumidityPercent == null || !Number.isFinite(Number(summary.meanHumidityPercent)) ? null : Number(summary.meanHumidityPercent),
     ratioLabel: ratioText(row.ratio),
     durationLabel: durationText(from, to),
     hint: roundHint(summary, row.linked, row.boundaryPending),
     state: state.label,
     tone: state.tone,
     deviceId: row.deviceId || '',
-    baseline: baseline > 0 ? baseline : null,
     windowFrom: new Date(from).toISOString(),
     windowTo: new Date(to).toISOString(),
     to: recordsDetailTarget(row, returnTo())
@@ -218,12 +221,19 @@ function roundItem(row, carried, now) {
 }
 // 涨跌只在证据有效时显示；缺测原因用一句话说明，不把设备问题说成发酵结束。
 function roundHint(summary, linked, boundaryPending) {
-  const hint = !linked ? '未关联设备，无法计算膨胀倍数'
-    : summary.baselineStatus === 'pending' ? '基线计算中'
-      : summary.baselineStatus === 'insufficient' ? '基线采样不足'
-        : summary.heightStale ? '数据偏旧，沿用上次读数'
-          : summary.baselineIncomplete ? '基线采样未满，仅供参考' : '';
-  return [hint, boundaryPending ? '结束边界待核实' : ''].filter(Boolean).join(' · ');
+  const hints = [];
+  if (!linked) hints.push('未关联设备，无法计算膨胀倍数');
+  else {
+    if (summary.baselineStatus === 'late') hints.push('起始高度未知，无法计算膨胀倍数');
+    else if (summary.baselineStatus === 'pending') hints.push('基线计算中');
+    else if (summary.baselineStatus === 'insufficient') hints.push('基线采样不足');
+    if (summary.coverageStartsLate) hints.push('关联晚于开喂');
+    if (summary.coverageBroken && !summary.coverageStartsLate) hints.push('关联有中断');
+    if (summary.heightStale) hints.push('数据偏旧，沿用上次读数');
+    if (summary.baselineIncomplete) hints.push('基线采样未满，仅供参考');
+  }
+  if (boundaryPending) hints.push('结束边界待核实');
+  return hints.join(' · ');
 }
 function observationItem(row) {
   return {
@@ -238,7 +248,9 @@ function observationItem(row) {
 // 保留各项时间顺序，再按发酵轮次、观察记录分组展示；设备采样统一收进「本日全部数据」入口。
 const timeline = computed(() => {
   if (!model.value) return [];
-  const now = Date.now();
+  // 新读取与缓存恢复都使用模型自己的截点，状态、采样新鲜度与发酵时长保持一致。
+  const restoredAt = Date.parse(model.value.asOf);
+  const now = Number.isFinite(restoredAt) ? restoredAt : Date.now();
   const items = model.value.continuations.map((row) => roundItem(row, true, now));
   for (const row of model.value.events) items.push(row.kind === 'feeding' ? roundItem(row, false, now) : observationItem(row));
   return items.sort((a, b) => a.at - b.at);
@@ -256,38 +268,15 @@ const deviceBlocks = computed(() => {
 // 「本日全部数据」入口：采样最多的设备（并列取靠前者）；设备明细仍保留给空态判断。
 const dayDataBlock = computed(() => deviceBlocks.value.reduce((best, item) => (!best || item.count > best.count ? item : best), null));
 const dayDataPartial = computed(() => deviceBlocks.value.some((item) => item.partial));
-// 轮次摘要复用单日采样，按设备归并后裁到本轮窗口。
-const deviceSamples = computed(() => {
-  const map = new Map();
-  for (const row of model.value?.devices || []) {
-    if (!row.device_id) continue;
-    map.set(row.device_id, [...(map.get(row.device_id) || []), ...(row.samples || [])]);
-  }
-  return map;
-});
-function meanOf(values) {
-  const nums = values.filter((value) => Number.isFinite(value));
-  return nums.length ? nums.reduce((sum, value) => sum + value, 0) / nums.length : null;
-}
 function metricText(value, suffix, digits = 0) {
   if (value == null || !Number.isFinite(value)) return '—';
   // 膨胀倍数保留两位小数，温度和湿度按原设计取整。
   return `${digits ? Number(value).toFixed(digits) : Math.round(value)}${suffix}`;
 }
-// 卡片上的三项来自本轮实测：最高膨胀倍数取窗口内最高高度，温度优先用采样均值。
+// 三项全部来自同一轮摘要：原始设备块只负责入口，不得绕过基线可信度另算峰值。
 function roundMetrics(item) {
-  const samples = item.deviceId ? deviceSamples.value.get(item.deviceId) || [] : [];
-  const rows = samples.filter((row) => {
-    const at = Date.parse(row.recorded_at);
-    return Number.isFinite(at) && at >= item.at && at <= item.atEnd;
-  });
-  const heights = rows.map((row) => Number(row.height_mm)).filter((value) => value > 0);
-  let peak = item.expansion;
-  if (item.baseline > 0 && heights.length) peak = expansionMultipleFrom(Math.max(...heights), item.baseline);
-  else if (peak != null) peak = 1 + peak / 100;
-  const temp = meanOf(rows.map((row) => Number(row.temperature_c))) ?? item.meanTemp;
-  const humidity = meanOf(rows.map((row) => Number(row.humidity_percent)));
-  return { peak: formatExpansionRatio(peak), temp: metricText(temp, '°C'), humidity: metricText(humidity, '%') };
+  const peak = item.peakExpansion == null ? null : 1 + item.peakExpansion / 100;
+  return { peak: formatExpansionRatio(peak), temp: metricText(item.meanTemp, '°C'), humidity: metricText(item.meanHumidity, '%') };
 }
 const roundCards = computed(() => roundItems.value.map((item) => ({ ...item, metrics: roundMetrics(item) })));
 
@@ -311,7 +300,7 @@ async function load() {
     if (Array.isArray(names)) starters.value = names;
   }
   const keep = !!model.value && loadedPosition === position;
-  if (!keep) { model.value = null; hasMore.value = false; }
+  if (!keep) { model.value = null; restoredSnapshot.value = false; hasMore.value = false; }
   error.value = ''; notice.value = ''; loading.value = false;
   if (!owner) return;
   loading.value = true;
@@ -334,6 +323,7 @@ async function load() {
     if (!current() || !factPage) return;
     hasMore.value = factPage.hasMore;
     model.value = recordsDayModel({ day, facts: factPage.rows, context, devices, now: Date.now() });
+    restoredSnapshot.value = false;
     // 自动结束的轮次归档到数据库（reason = 'auto'），与手动结束区分；结束边界未核实完整时不写。
     for (const round of [...model.value.events, ...model.value.continuations]) {
       if (round.kind === 'feeding' && !round.boundaryPending) void persistAutoClosure({ feedingId: round.id, summary: round.summary, closure: round.closure });
@@ -633,6 +623,7 @@ onUnmounted(() => {
         <div v-if="loading && !model" class="m-skeleton" role="status" aria-label="正在读取记录"><span></span><span></span></div>
         <p v-if="error" class="m-error" role="alert">{{ error }}</p>
         <p v-if="notice" class="m-muted" role="status">{{ notice }}</p>
+        <p v-if="restoredSnapshot" class="m-muted" role="status">正在显示上次读取的快照，时长与数据保持在同一截点，等待刷新。</p>
         <p v-if="marksNotice" class="m-muted" role="status">{{ marksNotice }}</p>
         <template v-if="model">
           <section v-if="roundCards.length" class="record-group round-group">
@@ -643,6 +634,7 @@ onUnmounted(() => {
                 <span class="feed-card-detail">详情 ›</span>
               </span>
               <span class="feed-card-sub">喂养比例 {{ item.ratioLabel }} · 发酵 {{ item.durationLabel }}</span>
+              <span v-if="item.hint" class="feed-card-hint">{{ item.hint }}</span>
               <span class="feed-metrics">
                 <span><strong>{{ item.metrics.peak }}</strong><small>最高膨胀倍数</small></span>
                 <span><strong>{{ item.metrics.temp }}</strong><small>平均温度</small></span>
@@ -712,6 +704,7 @@ onUnmounted(() => {
 .feed-card-state{font-size:11px;line-height:20px;font-weight:400;color:var(--text-secondary)}
 .feed-card-detail{justify-self:end;font-size:12px;line-height:20px;font-weight:500;color:var(--m-text-link)}
 .feed-card-sub{font-size:11px;line-height:16px;color:var(--text-secondary)}
+.feed-card-hint{font-size:11px;line-height:16px;color:var(--warning-text)}
 .feed-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .feed-metrics > span{display:grid;align-content:start;gap:5px;min-height:57px;padding:6px 8px;border-radius:10px;background:var(--m-disc)}
 .feed-metrics strong{font-size:14px;line-height:20px;font-weight:500}

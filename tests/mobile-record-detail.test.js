@@ -174,6 +174,31 @@ async function flush() {
   page.stop();
 }
 
+// 首个有效高度晚于开喂：详情页不能画出精确倍数，也不能把旧的 device 基线偷偷拿来算。
+{
+  const summary = {
+    ...closed, windowStatus: 'in_progress', windowClosed: false, baselineHeightMm: null, baselineSource: null,
+    baselineStatus: 'late', baselinePending: false, baselineIncomplete: false, heightStale: false,
+    dataQuality: 'partial', dataQualityReason: 'first_height_late', firstHeightLate: true,
+    peakExpansionPercent: null, expansionPercent: null, measurementCount: 3, currentHeightMm: 70.1
+  };
+  const measurements = [
+    at('2026-10-25T00:30:00Z', { height_mm: 56.8 }),
+    at('2026-10-25T01:00:00Z', { height_mm: 66.8 }),
+    at('2026-10-25T02:00:00Z', { height_mm: 70.1 })
+  ];
+  const legacyBaseline = { ...record, input: { baseline_source: 'device', baseline_height_mm: 61.9 } };
+  const page = await mount({ feeding: legacyBaseline, link: { device_id: 'd1', active_to: null }, measurements, unavailableReason: '', summary });
+  assert.equal(page.vm.baseline, null, 'a legacy device baseline cannot resurrect a ratio the summary rejected');
+  assert.equal(page.vm.roundCharts.expansion, null, 'no expansion curve without a trustworthy baseline');
+  assert.equal(page.vm.peakExpansion, '', 'no peak multiple');
+  assert.equal(page.vm.expansionText, '—');
+  assert.equal(page.vm.state.label, '起始高度未知');
+  assert.match(page.vm.hint, /起始高度未知/);
+  assert.equal(page.vm.baselineSourceText, '首个有效高度晚于开喂');
+  page.stop();
+}
+
 // 模板：提示只渲染一次（曲线区），不再在「本轮记录」里重复。
 assert.equal((descriptor.template.content.match(/class="window-hint"/g) || []).length, 1);
 assert.doesNotMatch(descriptor.template.content, /\{\{ hint \}\}/, 'details section no longer repeats the hint');

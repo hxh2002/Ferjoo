@@ -6,6 +6,7 @@ import { isWelcomeHost, isWelcomeRoute, productRedirect, PRODUCT_ORIGIN } from '
 import { desktopNavItems } from '../src/lib/desktop-nav.js';
 import { pageTitle } from '../src/lib/page-title.js';
 import { safeRedirect, usesMobileAccountLayout, accountDestination } from '../src/lib/accountNavigation.js';
+import { fitScale } from '../src/lib/artboard-fit.js';
 
 const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
 const compile = (file) => {
@@ -201,4 +202,45 @@ assert.doesNotMatch(welcomeFile, /--switcher-nudge/);
 assert.match(welcomeFile, /\.switcher \{ display: none; \}/);
 assert.match(welcomeFile, /\.pager \{ display: none; \}/);
 
-console.log('ok - hostname entry, one responsive shell, shared state/cache, desktop-gated CSS, plain copy and welcome navigation');
+// 7. The artboard fills the viewport instead of freezing at its design pixels.
+// `scale()` takes a unitless ratio, so a plain `calc(100vw / 375)` is a length and the whole
+// transform is invalid — that is what left the welcome page stuck at 375×812 / 1440×900.
+assert.doesNotMatch(welcomeFile, /scale\((?:min\()?calc\(100(?:vw|dvh) \/ \d+\)/, 'scale() never receives a bare length division');
+assert.doesNotMatch(welcomeFile, /scale\((?:min\()?calc\(100(?:vw|dvh) \/ \d+px\)/, 'design sizes live in variables, not magic numbers');
+const artboardRule = welcomeFile.match(/\n\.frame \{[\s\S]*?\n\}/)?.[0] || '';
+const fitRule = welcomeFile.match(/\n\.fit \{[\s\S]*?\n\}/)?.[0] || '';
+assert.match(fitRule, /display: flex;/, 'flex centers an oversized design box before scaling');
+assert.match(fitRule, /align-items: center; justify-content: center;/, 'both axes remain centered after scaling');
+assert.match(artboardRule, /--art-w: 375px;\s*\n\s*--art-h: 812px;/, 'narrow artboard is a variable pair');
+assert.match(artboardRule, /flex: none;/, 'the flex container cannot shrink the fixed artboard');
+assert.match(artboardRule, /width: var\(--art-w\);/, 'frame width follows the artboard variable');
+assert.match(artboardRule, /height: var\(--art-h\);/, 'frame height follows the artboard variable');
+const artboardTransform = artboardRule.match(/^\s*transform:\s*([^;]+);/m)?.[1] || '';
+assert.ok(artboardTransform, 'the frame declares a transform');
+assert.equal(
+  (artboardTransform.match(/\(/g) || []).length,
+  (artboardTransform.match(/\)/g) || []).length,
+  'the full transform has balanced parentheses; an extra ")" makes the browser discard it'
+);
+const artboardScale = [...artboardRule.matchAll(/transform: scale\(([^;]+)\);/g)].map((match) => match[1]);
+assert.ok(artboardScale.length, 'the frame sets its own scale');
+for (const expression of artboardScale) {
+  assert.match(expression, /var\(--art-scale/, `scale() reads a measured ratio: ${expression}`);
+  assert.match(expression, /calc\(100(?:vw|dvh) \/ var\(--art-[wh]\)\)/, `the pre-mount fallback divides length by length: ${expression}`);
+}
+assert.match(welcomeFile, /@media \(min-width: 900px\) \{\s*(?:[^}]*\n)?\s*\.frame \{ --art-w: 1440px; --art-h: 900px; \}/, 'wide artboard only swaps the variable pair');
+assert.match(welcomeFile, /frame\.style\.setProperty\('--art-scale'/, 'the ratio is measured from the live box');
+assert.match(welcomeFile, /new ResizeObserver\(measureArtboard\)/, 'viewport and container changes are observed');
+assert.match(welcomeFile, /window\.visualViewport\?\.addEventListener\('resize', measureArtboard\)/, 'mobile address-bar and rotation changes re-measure');
+assert.match(welcomeFile, /<div ref="frameEl" class="frame">/);
+
+assert.equal(fitScale(375, 812, 375, 812), 1, 'exact fit keeps scale 1');
+assert.equal(fitScale(750, 1624, 375, 812), 2, 'room for twice the artboard scales up');
+assert.equal(fitScale(1440, 900, 1440, 900), 1, 'wide artboard fits itself');
+assert.equal(fitScale(1000, 2000, 375, 812), 2000 / 812, 'contain: the tighter axis wins');
+assert.equal(fitScale(2000, 812, 375, 812), 1, 'height stays the limiter when it is tighter');
+assert.equal(fitScale(0, 900, 1440, 900), 1, 'unmeasured boxes fall back to 1 instead of collapsing the page');
+assert.equal(fitScale(Number.NaN, 900, 375, 812), 1, 'garbage measurements never produce NaN scale');
+assert.equal(fitScale(800, 600, 0, 0), 1, 'a missing artboard size falls back to 1');
+
+console.log('ok - hostname entry, one responsive shell, shared state/cache, desktop-gated CSS, plain copy, welcome navigation and artboard fit');

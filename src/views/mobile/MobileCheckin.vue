@@ -80,13 +80,33 @@ const evidenceHint = computed(() => {
   if (proof.unavailableReason) return proof.unavailableReason;
   if (!summary) return '';
   if (summary.baselineStatus === 'pending') return '基线计算中…';
+  if (summary.baselineStatus === 'late') return '首个有效高度晚于开喂超过 40 分钟，起始高度未知，暂无法计算膨胀倍数。';
   if (summary.baselineStatus === 'insufficient') return '基线采样不足，暂无法计算膨胀倍数。';
-  if (summary.coverageStartsLate) return '设备关联晚于本轮喂养开始，起始高度不是真实起点，膨胀倍数仅供参考。';
-  if (summary.coverageBroken) return '本轮中间有一段时间设备未关联（换绑空窗期），这段时间的读数未计入。';
+  if (summary.coverageStartsLate) return summary.baselineSource === 'manual'
+    ? '设备关联晚于本轮喂养开始；已按手工起始高度计算膨胀倍数。'
+    : '设备关联晚于本轮喂养开始，本轮设备覆盖不完整。';
+  if (summary.coverageBroken) return '本轮中间有一段时间设备未关联（换绑空窗期），这段时间的读数未计入；已有起始基线不受影响。';
   if (proof.readNotice) return proof.readNotice;
   if (summary.heightStale) return '设备数据已中断，膨胀倍数沿用上次读数。';
   if (summary.baselineIncomplete) return '基线采样未满，膨胀倍数仅供参考。';
   return '';
+});
+// 证据卡上的起始高度必须说清「为什么是空的」：迟到、不足、待定是三种不同状态。
+const evidenceBaselineText = computed(() => {
+  const summary = feedingEvidence.value?.summary;
+  if (!summary) return '';
+  if (Number.isFinite(Number(summary.baselineHeightMm)) && summary.baselineHeightMm != null) return `${Number(summary.baselineHeightMm).toFixed(1)} mm`;
+  if (summary.baselineStatus === 'late') return '未建立（首个有效高度晚于开喂）';
+  if (summary.baselinePending) return '正在采样';
+  return '样本不足';
+});
+const evidenceSourceText = computed(() => {
+  const summary = feedingEvidence.value?.summary;
+  if (!summary) return '';
+  if (summary.baselineStatus === 'late') return '自动基线不可用';
+  if (summary.baselineSource === 'manual') return '手工修正';
+  if (summary.baselineSource === 'sensor-min') return '传感器窗口（最低点回退）';
+  return '传感器窗口';
 });
 const reviewKeys = computed(() => diagnosisMode.value ? ['color', 'smell', 'height', 'ratio', 'elapsedHours'] : Object.keys(fieldLabels));
 const diagnosisReviewLabels = { color: '颜色 / 霉斑', smell: '气味', height: '涨幅表现', ratio: '喂养比例', elapsedHours: '喂养后经过' };
@@ -270,7 +290,7 @@ function applyPending(key) {
     />
     <section v-if="diagnosisMode && feedingEvidence" class="m-card">
       <p>传感器不能判断颜色、气味或食品安全，请手动确认。</p>
-      <template v-if="feedingEvidence"><p class="m-muted">{{ feedingEvidence.summary.historicalRound ? `历史轮次，截点为下一次喂养 ${feedingEvidence.summary.windowTo}` : '当前轮次' }} · 起始高度：{{ feedingEvidence.summary.baselineHeightMm == null ? '样本不足' : `${feedingEvidence.summary.baselineHeightMm.toFixed(1)} mm` }} · {{ feedingEvidence.summary.baselinePending ? '暂定' : '窗口已结束' }} · {{ feedingEvidence.summary.baselineSource === 'manual' ? '手工修正' : '传感器窗口' }}</p><p class="m-muted">膨胀倍数：{{ feedingEvidence.summary.expansionPercent == null ? '证据不足' : formatExpansionMultiple(feedingEvidence.summary.expansionPercent) }}。温度取本轮有效采样均值。{{ feedingEvidence.summary.heightStale || feedingEvidence.summary.temperatureStale ? '最新证据超过 40 分钟，未预填。' : '' }}</p><p v-if="evidenceHint" class="m-context" role="status">{{ evidenceHint }}</p></template>
+      <template v-if="feedingEvidence"><p class="m-muted">{{ feedingEvidence.summary.historicalRound ? `历史轮次，截点为下一次喂养 ${feedingEvidence.summary.windowTo}` : '当前轮次' }} · 起始高度：{{ evidenceBaselineText }} · {{ feedingEvidence.summary.historicalRound ? '窗口已结束' : '进行中' }} · {{ evidenceSourceText }}</p><p class="m-muted">膨胀倍数：{{ feedingEvidence.summary.expansionPercent == null ? '证据不足' : formatExpansionMultiple(feedingEvidence.summary.expansionPercent) }}。温度取本轮有效采样均值。{{ feedingEvidence.summary.heightStale || feedingEvidence.summary.temperatureStale ? '最新证据超过 40 分钟，未预填。' : '' }}</p><p v-if="evidenceHint" class="m-context" role="status">{{ evidenceHint }}</p></template>
       <p v-if="notice" role="status">{{ notice }}</p>
     </section>
     <p v-if="!storageAvailable" class="m-error" role="status">本机存储不可用，关闭页面可能丢失草稿。</p>

@@ -313,6 +313,39 @@ h.state.links = [link]; await h.vm.refresh(); await drain();
 h.stop();
 
 {
+  // 首个有效高度晚于开喂：设备正常读数，但起点未知，不能显示精确倍数，也不能说成「采样不足」。
+  const late = harness();
+  await login(late, 'late');
+  const lateFeed = { ...late.state.feeding, occurred_at: iso(150) };
+  late.state.feeding = lateFeed;
+  late.state.feedings = [lateFeed];
+  late.state.links = [{ starter_id: 's1', device_id: 'd1', active_from: iso(160), active_to: null }];
+  late.state.rows = [
+    { id: 'l1', recorded_at: iso(70), mode: 'fer', sensor_error: false, height_mm: 56.8, temperature_c: 27, humidity_percent: 100 },
+    { id: 'l2', recorded_at: iso(60), mode: 'fer', sensor_error: false, height_mm: 61.4, temperature_c: 27, humidity_percent: 100 },
+    { id: 'l3', recorded_at: iso(50), mode: 'fer', sensor_error: false, height_mm: 61.7, temperature_c: 27, humidity_percent: 100 },
+    { id: 'l4', recorded_at: iso(40), mode: 'fer', sensor_error: false, height_mm: 62.8, temperature_c: 27, humidity_percent: 100 },
+    { id: 'l5', recorded_at: iso(30), mode: 'fer', sensor_error: false, height_mm: 66.8, temperature_c: 27, humidity_percent: 100 },
+    { id: 'l6', recorded_at: iso(5), mode: 'fer', sensor_error: false, height_mm: 70.1, temperature_c: 27, humidity_percent: 100 }
+  ];
+  await late.vm.refresh(); await drain();
+  assert.equal(late.vm.summary.baselineStatus, 'late');
+  assert.equal(late.vm.summary.baselineHeightMm, null, 'a late first height never becomes the feeding baseline');
+  assert.equal(late.vm.summary.peakExpansionPercent, null);
+  assert.equal(late.vm.expansionText, '—', 'the home metric does not invent a ratio');
+  assert.equal(late.vm.state.label, '起始高度未知');
+  assert.equal(late.vm.jarLevel, null, 'the jar has no trustworthy level without a baseline');
+  assert.match(late.vm.jarCaption, /起始高度未知/);
+  assert.doesNotMatch(late.vm.jarCaption, /暂无高度数据/, 'readings exist; the problem is the missing starting point');
+  assert.equal(late.vm.jarStatus.label, '起始高度未知');
+  assert.doesNotMatch(late.vm.jarStatus.label, /采样不足/, 'a late baseline is not a sampling outage');
+  const lateHtml = await late.html();
+  assert.match(lateHtml, /起始高度未知/);
+  assert.doesNotMatch(lateHtml, />1\.\d\d倍</, 'no precise multiple on the device home');
+  late.stop();
+}
+
+{
   const only = harness();
   only.state.devices = [{ device_id: 'only-1', created_at: iso(1) }];
   only.state.links = [];
