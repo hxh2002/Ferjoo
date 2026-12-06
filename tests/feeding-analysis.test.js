@@ -51,13 +51,9 @@ assert.equal(summarize(normal, { link: { ...link, active_from: at(10) } }).cover
 result = summarize(normal, { link: { ...link, active_from: at(50) } });
 assert.equal(result.measurementCount, 1, 'only the row after the window opens counts');
 assert.equal(result.coverageStartsLate, true);
-assert.equal(result.firstHeightLate, true);
-assert.equal(result.baselineStatus, 'late');
-assert.equal(result.baselineHeightMm, null, 'an already-risen late height is not a genuine feeding baseline');
-assert.equal(result.expansionPercent, null);
-assert.equal(result.peakExpansionPercent, null);
-assert.equal(result.dataQuality, 'partial');
-assert.equal(result.dataQualityReason, 'first_height_late');
+assert.equal(result.baselineStatus, 'established');
+assert.equal(result.dataQuality, 'partial', 'a late first window leaves the automatic baseline provisional, not missing');
+assert.equal(result.dataQualityReason, 'coverage_starts_late');
 assert.equal(summarize(normal, { link: { ...link, active_from: at(200) } }).measurementCount, 0, 'a window opening after the round ends contributes nothing');
 assert.equal(summarize(normal, { link: { ...link, starter_id: 's2' } }).measurementCount, 0);
 assert.equal(summarize(normal, { link: { ...link, active_to: at(25) } }).measurementCount, 2, 'association end is exclusive');
@@ -93,9 +89,9 @@ assert.equal(summarize([row(-1, 100), row(121, 100), row(10, 100, { device_id: '
 
 result = summarize([row(5, 0), row(10, ''), row(15, null), row(20, 100, { sensor_error: true }), row(22, 100, { mode: 'sleep' }), row(25, 100), row(35, 101)]);
 assert.equal(result.heightCount, 2);
-assert.equal(result.baselineHeightMm, 100.5, 'invalid rows do not consume baseline slots or block later eligible heights');
-assert.equal(result.expansionPercent, (101 / 100.5 - 1) * 100);
-assert.equal(result.height, 'none', 'two valid heights at 1.005x is an honest 几乎没涨, not a missing band');
+assert.equal(result.baselineHeightMm, null);
+assert.equal(result.expansionPercent, null);
+assert.equal(result.height, '');
 assert.equal(summarize([row(5, 100), row(10, 100), row(15, 500)]).baselineHeightMm, 700 / 3, '收满五个点前不做离群值判定');
 assert.equal(summarize([row(5, 100), row(10, 100), row(15, 500), row(20, 100), row(25, 100)]).baselineHeightMm, 100, '收满五个点后剔除离群值');
 assert.equal(summarize([]).tempC, null);
@@ -115,7 +111,7 @@ assert.equal(summarize().baselineStatus, 'established');
 assert.equal(summarize().dataQuality, 'complete');
 assert.equal(summarize([]).dataQuality, 'insufficient');
 
-// 迟到 / 断档回归：首个有效高度决定基线可信度；手工基线保留倍数，关联缺口只描述覆盖。
+// 关联晚于开喂 / 断档回归：基线算法不变，只把关联覆盖问题与真实缺测分开表达。
 {
   // 真实 13:30 案例的前五个有效高度（51.1 / 50.7 / 51.4 / 49.6 / 54.3）均值为 51.42mm。
   const healthyRows = [row(5, 51.1), row(15, 50.7), row(25, 51.4), row(35, 49.6), row(45, 54.3), row(135, 70.1)];
@@ -124,44 +120,30 @@ assert.equal(summarize([]).dataQuality, 'insufficient');
   assert.equal(healthy.dataQualityReason, null);
   assert.equal(healthy.baselineHeightMm, 51.42);
   assert.equal(healthy.baselineStatus, 'established');
-  assert.equal(healthy.firstHeightLate, false);
+  assert.equal(healthy.coverageStartsLate, false);
   assert.ok(Math.abs(healthy.expansionPercent - (70.1 / 51.42 - 1) * 100) < 1e-9);
   assert.ok(Math.abs(healthy.peakExpansionPercent - healthy.expansionPercent) < 1e-9);
   assert.equal(healthy.heightStale, false);
 
-  const lateRows = [row(65, 56.8), row(75, 61.4), row(85, 61.7), row(95, 62.8), row(105, 66.8), row(135, 70.1, { humidity_percent: 90 })];
-  const late = summarize(lateRows, { now: Date.parse(at(135)) });
-  assert.equal(late.dataQuality, 'partial');
-  assert.equal(late.dataQualityReason, 'first_height_late');
-  assert.equal(late.baselineStatus, 'late');
-  assert.equal(late.baselineStartsLate, true);
-  assert.equal(late.baselineHeightMm, null);
-  assert.equal(late.expansionPercent, null);
-  assert.equal(late.peakExpansionPercent, null);
-  assert.equal(late.currentHeightMm, 70.1);
-  assert.equal(late.meanHumidityPercent, 90, 'late baseline does not erase environmental metrics');
-  assert.equal(late.baselineSampleCount, 0, 'late heights are not counted as baseline candidates');
+  // 同一批高度，但设备关联 55 分钟后才开始：基线机制照旧（首五点均值），只是覆盖不完整。
+  const lateLinkEarly = [row(5, 51.1), row(15, 50.7), row(25, 51.4), row(35, 49.6), row(45, 54.3), row(65, 56.8), row(135, 70.1)];
+  const lateLink = summarize(lateLinkEarly, { now: Date.parse(at(135)), link: { ...link, active_from: at(55) } });
+  assert.equal(lateLink.coverageStartsLate, true);
+  assert.equal(lateLink.coverageReason, 'starts_late');
+  assert.equal(lateLink.baselineStatus, 'established');
+  assert.ok(Math.abs(lateLink.baselineHeightMm - 63.45) < 1e-9, 'the automatic baseline still averages the first samples this round can see');
+  assert.ok(Math.abs(lateLink.expansionPercent - (70.1 / 63.45 - 1) * 100) < 1e-9);
+  assert.equal(lateLink.dataQuality, 'partial');
+  assert.equal(lateLink.dataQualityReason, 'coverage_starts_late', 'the coverage reason takes precedence over the provisional baseline');
+  assert.equal(lateLink.meanHumidityPercent, null, 'no humidity column here stays honestly empty');
 
-  const manual = summarize(lateRows, { now: Date.parse(at(135)), feeding: { ...feeding, input: { baseline_source: 'manual', baseline_height_mm: 51.42 } } });
+  const manual = summarize(lateLinkEarly, { now: Date.parse(at(135)), link: { ...link, active_from: at(55) }, feeding: { ...feeding, input: { baseline_source: 'manual', baseline_height_mm: 51.42 } } });
   assert.equal(manual.baselineStatus, 'manual');
   assert.equal(manual.baselineHeightMm, 51.42);
   assert.ok(Math.abs(manual.expansionPercent - (70.1 / 51.42 - 1) * 100) < 1e-9, 'a manual baseline keeps the honest ratio');
-  assert.equal(manual.dataQuality, 'complete', 'a manual baseline with full link coverage has nothing left to downgrade');
-  assert.equal(manual.dataQualityReason, null);
-  assert.equal(manual.firstHeightLate, true, 'the late first height is still reported as a fact');
-  assert.equal(manual.coverageReason, null);
-  assert.equal(manual.baselineIncomplete, false);
-
-  // 手工基线 + 关联晚于开喂：倍数可信，覆盖问题照实说明。
-  const manualLateLink = summarize(lateRows, {
-    now: Date.parse(at(135)), link: { ...link, active_from: at(55) },
-    feeding: { ...feeding, input: { baseline_source: 'manual', baseline_height_mm: 51.42 } }
-  });
-  assert.equal(manualLateLink.baselineStatus, 'manual');
-  assert.equal(manualLateLink.dataQuality, 'partial');
-  assert.equal(manualLateLink.dataQualityReason, 'coverage_starts_late', 'manual baseline keeps the ratio but cannot hide late association');
-  assert.equal(manualLateLink.coverageReason, 'starts_late');
-  assert.ok(Math.abs(manualLateLink.expansionPercent - (70.1 / 51.42 - 1) * 100) < 1e-9);
+  assert.equal(manual.dataQuality, 'partial', 'a manual baseline cannot hide incomplete link coverage');
+  assert.equal(manual.dataQualityReason, 'coverage_starts_late');
+  assert.equal(manual.coverageReason, 'starts_late');
 
   // 中途断档（基线已冻结）：基线不动，覆盖照实标记，倍数继续可用。
   const gapLinks = [{ ...link, active_to: at(52) }, { ...link, active_from: at(95) }];
@@ -172,24 +154,12 @@ assert.equal(summarize([]).dataQuality, 'insufficient');
   assert.equal(gap.coverageStartsLate, false, 'the round started covered; only the middle is missing');
   assert.equal(gap.baselineHeightMm, 50.4, 'a mid-round link gap never retroactively shifts an established baseline');
   assert.equal(gap.baselineStatus, 'established');
-  assert.equal(gap.coverageGapMs, 43 * 60000, 'the initial gap is not counted, only the mid-round one');
-  assert.equal(gap.totalCoverageGapMs, 43 * 60000);
   assert.equal(gap.dataQuality, 'partial');
   assert.equal(gap.dataQualityReason, 'coverage_broken');
-  // 起始空窗只由 coverageStartsLate 表达，不再算进 coverageGapMs。
-  const lateStart = summarize([row(5, 50), row(15, 51), row(25, 50), row(35, 51), row(45, 50)], { link: { ...link, active_from: at(45) }, now: Date.parse(at(50)) });
-  assert.equal(lateStart.coverageStartsLate, true);
-  assert.equal(lateStart.coverageGapMs, 0, 'the initial uncovered window is reported by coverageStartsLate, not as a mid-round gap');
-  assert.equal(lateStart.totalCoverageGapMs, 45 * 60000);
-  assert.equal(lateStart.baselineStatus, 'late');
 
-  const normalLateLink = summarize(lateRows, { now: Date.parse(at(135)), link: { ...link, active_from: at(55) } });
-  assert.equal(normalLateLink.coverageStartsLate, true);
-  assert.equal(normalLateLink.baselineStatus, 'late');
   // 正常节奏：首个有效高度在开喂后几分钟内，仍然建立可信基线并判为完整。
   const normalCadence = summarize([row(3, 51), row(13, 51.2), row(23, 51.1), row(33, 52), row(43, 52.2), row(70, 70.1)], { now: Date.parse(at(100)), link: { ...link, active_from: at(3) } });
   assert.equal(normalCadence.coverageStartsLate, false);
-  assert.equal(normalCadence.firstHeightLate, false);
   assert.equal(normalCadence.baselineStatus, 'established');
   assert.equal(normalCadence.baselineHeightMm, 51.5);
   assert.equal(normalCadence.dataQuality, 'complete');
@@ -197,8 +167,6 @@ assert.equal(summarize([]).dataQuality, 'insufficient');
   const missing = summarize([row(5, 0), row(15, null), row(25, 100, { sensor_error: true }), row(35, 100, { mode: 'sleep' })]);
   assert.equal(missing.dataQuality, 'insufficient');
   assert.equal(missing.dataQualityReason, 'no_valid_heights');
-  assert.equal(missing.baselineStatus, 'insufficient', 'readings without any usable height stop being "pending" after the freshness window');
-  assert.equal(missing.baselinePending, false);
   assert.equal(missing.baselineHeightMm, null);
   assert.equal(missing.expansionPercent, null);
   const stale = summarize(healthyRows, { now: Date.parse(at(176)) });

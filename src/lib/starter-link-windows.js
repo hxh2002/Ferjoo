@@ -17,10 +17,13 @@ const iso = (ms) => new Date(ms).toISOString();
 
 /** 一条关联记录转成窗口；缺设备、起点非法或零长度（to <= from）的记录返回 null。 */
 export function linkWindow(link) {
-  const from = time(link?.active_from);
-  const to = link?.active_to == null ? Infinity : time(link.active_to);
+  // 已按轮次归属裁剪好的窗口（带计算后的 from/to）优先用裁剪结果，不要再退回原始 active_from，
+  // 否则「开喂后才绑定」的回填会在复算时被丢掉。
+  const computed = Number.isFinite(link?.from) && Number.isFinite(link?.to);
+  const from = computed ? link.from : time(link?.active_from);
+  const to = computed ? link.to : link?.active_to == null ? Infinity : time(link.active_to);
   if (!link?.device_id || !Number.isFinite(from) || Number.isNaN(to) || !(to > from)) return null;
-  return { deviceId: String(link.device_id), starterId: link.starter_id ?? null, from, to, links: [link] };
+  return { deviceId: String(link.device_id), starterId: link.starter_id ?? null, from, to, openEnded: !!link.openEnded, links: [link] };
 }
 
 /** 按 device_id + starter_id 合并重叠 / 首尾相接的窗口，结果按起点升序。 */

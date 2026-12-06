@@ -162,7 +162,7 @@ async function fetchSnapshot(owner, id) {
       listCareRecords({ userId: owner, kind: 'feeding', limit: 200 })
     ]);
     const closures = await loadWindowClosures(owner, feedings.map((row) => row.id));
-    const rounds = starterRoundDeviceWindows(links, { starterId: starterId.value, feedings, closures });
+    const rounds = starterRoundDeviceWindows(links, { starterId: starterId.value, feedings, closures, allLinks: links });
     windows = clipWindows(rounds.filter((window) => window.deviceId === id), startMs, endMs);
   }
 

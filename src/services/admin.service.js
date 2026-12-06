@@ -479,6 +479,7 @@ async function deviceRoundsForRange(client, deviceId, links, { fromMs, toMs }) {
         feedings,
         nextFeedingAt: starterFeedings[index + 1]?.occurred_at,
         windowEndedAt: closure?.ended_at,
+        allLinks: links,
         now
       }).filter((window) => window.deviceId === deviceId && rangesOverlap(window.from, window.to, fromMs, toMs));
       for (const window of windows) {

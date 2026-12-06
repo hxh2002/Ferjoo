@@ -39,29 +39,50 @@ export function nextDeviceFeeding(feedings = [], { feeding, deviceId, links = []
  * 把关联窗口裁剪成某酵种本轮的传感器归属窗口。
  * 没传轮次集合时无法证明共享设备上的排他归属，故返回空窗口；有明确设备ID的快照看轮次才读取。
  */
-export function roundDeviceWindows(links = [], { feeding, feedings = [], nextFeedingAt, windowEndedAt, now = Date.now() } = {}) {
+export function roundDeviceWindows(links = [], { feeding, feedings = [], nextFeedingAt, windowEndedAt, now = Date.now(), allLinks = links } = {}) {
   const starterId = feeding?.starter_id;
   const round = roundBoundary({ feeding, nextFeedingAt, windowEndedAt, now });
   if (!starterId || !Number.isFinite(round.from)) return [];
+  const own = (link) => link.starter_id === starterId && link.device_id;
+  // 本轮开始时这台设备还没绑定：只有在「开喂到绑定之间本酵种没有任何设备在观测」时，
+  // 这段头部采样才只可能来自这台设备，可以回填。换设备 / 重绑的接续段不适用。
+  const observedBefore = (linkedFrom) => (allLinks || []).some((other) => {
+    if (!own(other)) return false;
+    const from = time(other.active_from);
+    const to = other.active_to == null ? Infinity : time(other.active_to);
+    return from < linkedFrom && to > round.from;
+  });
   return links.flatMap((link) => {
-    if (link.starter_id !== starterId || !link.device_id) return [];
-    const from = Math.max(round.from, time(link.active_from));
-    const handover = nextDeviceFeeding(feedings, { feeding, deviceId: link.device_id, links });
+    if (!own(link)) return [];
+    const linkedFrom = time(link.active_from);
+    // 开喂后才绑定并不表示此前的采样属于别轮；只有其他酵种在头部区间占有过设备才保持保守裁剪。
+    const competingOwner = linkedFrom > round.from && (allLinks || []).some((other) => {
+      if (other.starter_id === starterId || other.device_id !== link.device_id) return false;
+      const from = time(other.active_from);
+      const to = other.active_to == null ? Infinity : time(other.active_to);
+      return from < linkedFrom && to > round.from;
+    });
+    // 绑定晚于开喂、且此前本酵种没有任何设备观测：把这台设备的窗口回填到本轮起点。
+    const backfilled = linkedFrom > round.from && !competingOwner && linkedFrom <= round.to && !observedBefore(linkedFrom);
+    const from = backfilled ? round.from : Math.max(round.from, linkedFrom);
+    const handover = nextDeviceFeeding(feedings, { feeding, deviceId: link.device_id, links: allLinks });
     // 没有后续接管时 handover 为 NaN，必须按 Infinity 参与比较，否则整个窗口会被丢弃。
     const to = Math.min(round.to, link.active_to == null ? Infinity : time(link.active_to), Number.isFinite(handover) ? handover : Infinity);
     if (!Number.isFinite(from) || !(to > from)) return [];
-    return [{ ...link, from, to, deviceId: String(link.device_id), starterId }];
+    // 记录窗口是因「本轮仍在进行」而被撑到当前时刻：最后一条读数常常正好等于 now，右开边界不能吃掉它。
+    const openEnded = to === round.to && !round.closed;
+    return [{ ...link, from, to, deviceId: String(link.device_id), starterId, openEnded }];
   }).sort((a, b) => a.from - b.from || a.deviceId.localeCompare(b.deviceId));
 }
 
 /** 某酵种各轮次实际拥有的设备窗口；closures 可以是数组或按 feeding_id 索引的 Map。 */
-export function starterRoundDeviceWindows(links = [], { starterId, feedings = [], closures = [], now = Date.now() } = {}) {
+export function starterRoundDeviceWindows(links = [], { starterId, feedings = [], closures = [], now = Date.now(), allLinks = links } = {}) {
   const rounds = feedings
     .filter((row) => row?.kind === 'feeding' && row.starter_id === starterId)
     .sort((a, b) => time(a.occurred_at) - time(b.occurred_at));
   const endedAt = (id) => closures instanceof Map ? closures.get(id)?.ended_at : closures.find((row) => row.feeding_id === id)?.ended_at;
   return rounds.flatMap((feeding, index) => roundDeviceWindows(links, {
     feeding, feedings, nextFeedingAt: rounds[index + 1]?.occurred_at,
-    windowEndedAt: endedAt(feeding.id), now
+    windowEndedAt: endedAt(feeding.id), now, allLinks
   }));
 }

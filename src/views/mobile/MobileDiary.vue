@@ -224,8 +224,7 @@ function roundHint(summary, linked, boundaryPending) {
   const hints = [];
   if (!linked) hints.push('未关联设备，无法计算膨胀倍数');
   else {
-    if (summary.baselineStatus === 'late') hints.push('起始高度未知，无法计算膨胀倍数');
-    else if (summary.baselineStatus === 'pending') hints.push('基线计算中');
+    if (summary.baselineStatus === 'pending') hints.push('基线计算中');
     else if (summary.baselineStatus === 'insufficient') hints.push('基线采样不足');
     if (summary.coverageStartsLate) hints.push('关联晚于开喂');
     if (summary.coverageBroken && !summary.coverageStartsLate) hints.push('关联有中断');

@@ -5,11 +5,9 @@ import { coverageGaps, linkCoveringInstant, readPlans, rowInWindows, starterWind
 import { roundDeviceWindows } from '../lib/round-device-attribution.js';
 
 // 起始基线取本轮最早的 5 个采样点：首个有效高度即可用，收满 5 个点后用 MAD 剔除离群值再冻结。
-// 首个有效高度也必须在开喂后的新鲜度窗口内，否则不能把已经上涨的高度当作起始基线。
 const BASELINE_POINTS = 5;
 const BASELINE_MIN = 3;
-export const BASELINE_FRESH_MS = 40 * 60 * 1000;
-const FRESH_MS = BASELINE_FRESH_MS;
+const FRESH_MS = 40 * 60 * 1000;
 const MAX_FEEDING_ROWS = 40000;
 const time = (value) => value == null || value === '' ? NaN : new Date(value).getTime();
 const number = (value) => value == null || value === '' || typeof value === 'boolean' ? null : Number.isFinite(Number(value)) ? Number(value) : null;
@@ -48,8 +46,7 @@ function median(values) {
  * 喂养轮次摘要。设备归属取该酵种的「全部历史关联窗口」：
  * - links：该酵种全部关联（含已关闭窗口），轮次期间任何一段窗口内、且设备一致的读数都计入；
  * - link：兼容旧调用，只给一条关联时等价于 links=[link]。
- * 窗口可以晚于喂养时刻开始（重绑后继续的同一轮），coverageStartsLate 只描述关联覆盖；
- * 自动基线是否可用则由首个有效发酵高度决定，晚于 BASELINE_FRESH_MS 时 baselineStatus='late'。
+ * 窗口可以晚于喂养时刻开始（重绑后继续的同一轮），但这时起始基线不再代表真实起点，会标记 coverageStartsLate。
  * @param {{ measurements?: any[], feeding?: any, link?: any, links?: any[], now?: number, nextFeedingAt?: any, windowEndedAt?: any, windowEndedReason?: 'manual' | 'auto' }} [options]
  * windowEndedAt / windowEndedReason 来自 fermentation_window_closures 的 ended_at / reason（'manual' 或 'auto'）。
  */
@@ -105,25 +102,24 @@ function buildSummary({ measurements = [], feeding, link, links, now = Date.now(
   const unlinkedAt = Number.isFinite(lastWindowEnd) ? lastWindowEnd : NaN;
   const end = Math.min(currentTime, Number.isFinite(closedAt) ? closedAt : Infinity, Number.isFinite(unlinkedAt) ? unlinkedAt : Infinity);
   const coverage = matches ? coverageGaps(windows, fedAt, end) : { gaps: [], gapMs: 0, firstCoveredAt: null };
-  // 关联覆盖与基线可信度分开：前者描述设备归属，后者只看实际有效发酵高度。
+  // 第一段关联晚于喂养超过 40 分钟：起始高度已不是真实起点，膨胀倍数只能参考。
+  // 头部缺口也计入 coverageGapMs / coverageBroken：被其他酵种占用而保留的缺口确实属于不完整覆盖。
   const coverageStartsLate = matches && Number.isFinite(coverage.firstCoveredAt) && coverage.firstCoveredAt - fedAt > FRESH_MS;
-  // 起始空窗单独由 coverageStartsLate 表达；coverageBroken 只指已有关联之后的中途断档。
-  const coverageMidRoundGapMs = coverage.gaps.reduce((sum, gap) => sum + (gap.from === fedAt ? 0 : gap.to - gap.from), 0);
-  const coverageBroken = matches && coverageMidRoundGapMs > FRESH_MS;
+  const coverageBroken = matches && coverage.gapMs > FRESH_MS;
+  // 关联窗口右开：本轮仍在进行时，最后一条读数常常恰好等于「现在」，不能让右开边界把它吃掉。
+  const observedWindows = windows.map((window) => (window.openEnded ? { ...window, to: window.to + 1 } : window));
   const inWindow = (row) => {
     const at = time(row.recorded_at);
-    return at >= fedAt && at <= currentTime && at < (Number.isFinite(closedAt) ? closedAt : Infinity) && rowInWindows(row, windows);
+    return at >= fedAt && at <= currentTime && at < (Number.isFinite(closedAt) ? closedAt : Infinity) && rowInWindows(row, observedWindows);
   };
   const scoped = matches ? measurements.filter(inWindow).sort((a, b) => time(a.recorded_at) - time(b.recorded_at)) : [];
   const rows = scoped.filter((row) => row.mode === 'fer' && !row.sensor_error);
   const heights = rows.filter((row) => number(row.height_mm) > 0);
-  const firstHeightAt = time(heights[0]?.recorded_at);
-  // 是否迟到由实际首个有效高度证明，不能仅凭关联记录的创建时间否定正常采样。
-  const firstHeightLate = Number.isFinite(fedAt) && Number.isFinite(firstHeightAt) && firstHeightAt - fedAt > BASELINE_FRESH_MS;
-  const baselineStartsLate = firstHeightLate;
-  // 基线只从有效发酵高度累计：休眠、故障、零值和其他设备的行既不占名额，也不参与离群值复核。
-  const startPoints = heights.slice(0, BASELINE_POINTS);
-  const validStart = startPoints.map((row) => ({ row, value: number(row.height_mm) }));
+  // 基线从本轮最早的采样点开始累计：首个有效高度立即可用，收满五个点后做一次 MAD 复核再冻结。
+  const startPoints = scoped.slice(0, BASELINE_POINTS);
+  const validStart = startPoints
+    .map((row) => ({ row, value: number(row.height_mm) }))
+    .filter(({ row, value }) => row.mode === 'fer' && !row.sensor_error && value > 0);
   // 本轮结束或设备关联失效后不再有新点，此时才允许判定点数不足。
   const scanComplete = startPoints.length >= BASELINE_POINTS || windowClosed
     || (Number.isFinite(unlinkedAt) && unlinkedAt <= currentTime);
@@ -141,23 +137,19 @@ function buildSummary({ measurements = [], feeding, link, links, now = Date.now(
   }
   const retainedStart = validStart.filter((_, index) => !excludedStart.includes(index));
   const manualBaseline = feeding?.input?.baseline_source === 'manual' ? number(feeding.input.baseline_height_mm) : null;
-  const hasManualBaseline = manualBaseline > 0;
-  // 有效点不足三个时沿用既有最低点回退；但首点已经迟到时，任何自动回退都不诚实。
-  const baselineFallback = !firstHeightLate && scanComplete && retainedStart.length < BASELINE_MIN && startValues.length > 0;
-  const automaticBaseline = firstHeightLate ? null : baselineFallback ? Math.min(...startValues)
+  // 有效点不足三个时，退回前五个点里的最低点：宁可低估起点，也不要漏报膨胀。
+  const baselineFallback = scanComplete && retainedStart.length < BASELINE_MIN && startValues.length > 0;
+  const automaticBaseline = baselineFallback ? Math.min(...startValues)
     : retainedStart.length ? mean(retainedStart.map(({ value }) => value)) : null;
-  const baselineHeightMm = hasManualBaseline ? manualBaseline : automaticBaseline;
+  const baselineHeightMm = manualBaseline > 0 ? manualBaseline : automaticBaseline;
   const baselineSource = manualBaseline > 0 ? 'manual'
     : automaticBaseline == null ? null
       : baselineFallback ? 'sensor-min' : 'sensor-mean';
-  // 有读数却始终没有可用高度：过了新鲜度窗口还显示「等待基线」会骗人，应如实降为数据不足。
-  const baselineMissed = rows.length > 0 && !heights.length && Number.isFinite(fedAt) && Number.isFinite(currentTime)
-    && currentTime - fedAt > BASELINE_FRESH_MS;
   const baselinePending = Number.isFinite(fedAt) && Number.isFinite(currentTime) && currentTime >= fedAt
-    && !hasManualBaseline && automaticBaseline == null && !firstHeightLate && !scanComplete && !baselineMissed
+    && !(manualBaseline > 0) && automaticBaseline == null && !scanComplete
     && (!Number.isFinite(manualEnd) || currentTime < manualEnd);
-  const baselineIncomplete = !hasManualBaseline && automaticBaseline != null
-    && (!scanComplete || baselineFallback);
+  const baselineIncomplete = !(manualBaseline > 0) && automaticBaseline != null
+    && (!scanComplete || baselineFallback || coverageStartsLate);
   // 当前高度取最近一次有效读数：首个基线点对应 1.00 倍，之后缺测也沿用上一个点算出的膨胀倍数。
   const freshest = heights.at(-1);
   const freshestAt = time(freshest?.recorded_at);
@@ -193,22 +185,21 @@ function buildSummary({ measurements = [], feeding, link, links, now = Date.now(
   // 窗口状态与设备观测状态分开：设备缺测只降低数据质量，不结束本轮。
   const windowStatus = !Number.isFinite(fedAt) ? 'not_started' : windowClosed ? 'closed' : 'in_progress';
   const baselineStatus = !Number.isFinite(fedAt) ? null
-    : hasManualBaseline ? 'manual'
-      : firstHeightLate ? 'late'
-        : automaticBaseline != null ? 'established'
-          : baselinePending ? 'pending' : 'insufficient';
+    : manualBaseline > 0 ? 'manual'
+      : automaticBaseline != null ? 'established'
+        : baselinePending ? 'pending' : 'insufficient';
   const dataQuality = !Number.isFinite(fedAt) ? null
     : !matches || !heights.length ? 'insufficient'
-      : heightStale ? 'stale'
-        : baselineHeightMm == null ? (baselinePending || firstHeightLate ? 'partial' : 'insufficient')
-          : baselineIncomplete || coverageStartsLate || coverageBroken ? 'partial' : 'complete';
+      : baselineHeightMm == null ? (baselinePending ? 'partial' : 'insufficient')
+        : heightStale ? 'stale'
+          : baselineIncomplete || coverageBroken ? 'partial' : 'complete';
+  // 数据质量与关联覆盖分开表达：同是 partial，原因不同，界面不能都写成「数据不足」。
   const dataQualityReason = dataQuality == null || dataQuality === 'complete' ? null
     : dataQuality === 'insufficient' ? 'no_valid_heights'
       : dataQuality === 'stale' ? 'stale_heights'
-        : firstHeightLate && !hasManualBaseline ? 'first_height_late'
           : baselineHeightMm == null ? (baselinePending ? 'baseline_pending' : 'baseline_insufficient')
-            : baselineIncomplete ? 'baseline_incomplete'
-              : coverageStartsLate ? 'coverage_starts_late'
+            : coverageStartsLate ? 'coverage_starts_late'
+              : baselineIncomplete ? 'baseline_incomplete'
                 : coverageBroken ? 'coverage_broken' : null;
   const coverageReason = coverageStartsLate ? 'starts_late' : coverageBroken ? 'gap' : null;
   const summary = {
@@ -216,7 +207,7 @@ function buildSummary({ measurements = [], feeding, link, links, now = Date.now(
     tempC: temperatureStale || !temperatureCoverageReliable ? null : meanTempC, meanTempC, meanHumidityPercent, temperatureCoverageReliable, heightStale, temperatureStale, staleEvidence: heightStale || temperatureStale,
     elapsedHours: Number.isFinite(fedAt) && end >= fedAt ? (end - fedAt) / 3600000 : null,
     measurementCount: rows.length, heightCount: heights.length, temperatureCount: temperatures.length,
-    baselineSampleCount: firstHeightLate ? 0 : startPoints.length, baselineUsedCount: automaticBaseline == null || baselineFallback ? 0 : retainedStart.length, baselineExcludedCount: firstHeightLate ? 0 : excludedStart.length,
+    baselineSampleCount: startPoints.length, baselineUsedCount: baselineFallback ? 0 : retainedStart.length, baselineExcludedCount: excludedStart.length,
     latestMeasurementAt: freshest?.recorded_at || null,
     latestTemperatureAt: latestTemperature?.recorded_at || null,
     historicalRound, windowStatus, windowActive: Number.isFinite(fedAt) && !windowClosed, windowClosed,
@@ -224,8 +215,8 @@ function buildSummary({ measurements = [], feeding, link, links, now = Date.now(
     windowTo: Number.isFinite(end) && Number.isFinite(fedAt) && end >= fedAt ? new Date(end).toISOString() : null,
     windowClosedAt: windowClosed ? new Date(closedAt).toISOString() : null,
     windowEndReason, nextFeedingAt: Number.isFinite(scheduledEnd) ? new Date(scheduledEnd).toISOString() : null,
-    baselineStatus, dataQuality, dataQualityReason, baselineIncomplete, baselineStartsLate, firstHeightLate, firstHeightAt: heights[0]?.recorded_at || null,
-    linkedWindowCount: windows.length, coverageGapMs: coverageMidRoundGapMs, totalCoverageGapMs: coverage.gapMs, coverageStartsLate, coverageBroken, coverageReason,
+    baselineStatus, dataQuality, dataQualityReason, baselineIncomplete,
+    linkedWindowCount: windows.length, coverageGapMs: coverage.gapMs, coverageStartsLate, coverageBroken, coverageReason,
     risePhase: rise.phase, trendHeightMm: rise.trendHeightMm, highHeightMm: rise.highHeightMm, peakHeightMm: rise.peakHeightMm, peakAt: rise.peakAt,
   };
   return { summary, rows: scoped };
@@ -256,7 +247,7 @@ export async function loadFeedingEvidence(userId, starterId, feedingId) {
     .sort((a, b) => time(a.occurred_at) - time(b.occurred_at))[0]?.occurred_at || null;
   const manualAt = time(closure?.ended_at);
   const end = Math.min(now, nextFeedingAt ? time(nextFeedingAt) - 1 : Infinity, Number.isFinite(manualAt) && manualAt >= fedAt ? manualAt : Infinity);
-  const windows = roundDeviceWindows(links, { feeding, feedings, nextFeedingAt, windowEndedAt: closure?.ended_at, now });
+  const windows = roundDeviceWindows(links, { feeding, feedings, nextFeedingAt, windowEndedAt: closure?.ended_at, now, allLinks: links });
   const link = linkCoveringInstant(links, fedAt, { starterId }) || windows[0] || null;
   let measurements = [];
   let readNotice = '';

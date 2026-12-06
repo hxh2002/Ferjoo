@@ -174,13 +174,14 @@ async function flush() {
   page.stop();
 }
 
-// 首个有效高度晚于开喂：详情页不能画出精确倍数，也不能把旧的 device 基线偷偷拿来算。
+// 首个有效高度再晚，基线也照旧从本轮最早的有效点建立；文字只负责说明覆盖不完整，不能说成「起点未知」。
 {
   const summary = {
-    ...closed, windowStatus: 'in_progress', windowClosed: false, baselineHeightMm: null, baselineSource: null,
-    baselineStatus: 'late', baselinePending: false, baselineIncomplete: false, heightStale: false,
-    dataQuality: 'partial', dataQualityReason: 'first_height_late', firstHeightLate: true,
-    peakExpansionPercent: null, expansionPercent: null, measurementCount: 3, currentHeightMm: 70.1
+    ...closed, windowStatus: 'in_progress', windowClosed: false, baselineHeightMm: 61.9, baselineSource: 'sensor-mean',
+    baselineStatus: 'established', baselinePending: false, baselineIncomplete: false, heightStale: false,
+    coverageStartsLate: true, coverageReason: 'starts_late',
+    dataQuality: 'partial', dataQualityReason: 'coverage_starts_late',
+    peakExpansionPercent: (70.1 / 61.9 - 1) * 100, expansionPercent: (70.1 / 61.9 - 1) * 100, measurementCount: 3, currentHeightMm: 70.1
   };
   const measurements = [
     at('2026-10-25T00:30:00Z', { height_mm: 56.8 }),
@@ -189,13 +190,13 @@ async function flush() {
   ];
   const legacyBaseline = { ...record, input: { baseline_source: 'device', baseline_height_mm: 61.9 } };
   const page = await mount({ feeding: legacyBaseline, link: { device_id: 'd1', active_to: null }, measurements, unavailableReason: '', summary });
-  assert.equal(page.vm.baseline, null, 'a legacy device baseline cannot resurrect a ratio the summary rejected');
-  assert.equal(page.vm.roundCharts.expansion, null, 'no expansion curve without a trustworthy baseline');
-  assert.equal(page.vm.peakExpansion, '', 'no peak multiple');
-  assert.equal(page.vm.expansionText, '—');
-  assert.equal(page.vm.state.label, '起始高度未知');
-  assert.match(page.vm.hint, /起始高度未知/);
-  assert.equal(page.vm.baselineSourceText, '首个有效高度晚于开喂');
+  assert.equal(page.vm.baseline, 61.9, 'the summary baseline is what the detail page shows');
+  assert.notEqual(page.vm.roundCharts.expansion, null, 'a measured baseline still draws the expansion curve');
+  assert.equal(page.vm.peakExpansion, '1.13倍');
+  assert.equal(page.vm.state.label, '关联晚于开喂', 'coverage is reported honestly even with a measured baseline');
+  assert.match(page.vm.hint, /设备关联晚于本轮喂养开始/);
+  assert.doesNotMatch(page.vm.hint, /起始高度未知/);
+  assert.equal(page.vm.baselineSourceText, '设备自动');
   page.stop();
 }
 

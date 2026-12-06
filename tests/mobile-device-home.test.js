@@ -313,7 +313,8 @@ h.state.links = [link]; await h.vm.refresh(); await drain();
 h.stop();
 
 {
-  // 首个有效高度晚于开喂：设备正常读数，但起点未知，不能显示精确倍数，也不能说成「采样不足」。
+  // 设备在开喂后才开始传数据：基线照旧从本轮最早的五个有效点算，倍数照算，
+  // 但因为从开喂到第一个有效高度隔了 80 分钟，界面只描述关联/采样覆盖，而不是「起点未知」。
   const late = harness();
   await login(late, 'late');
   const lateFeed = { ...late.state.feeding, occurred_at: iso(150) };
@@ -329,19 +330,26 @@ h.stop();
     { id: 'l6', recorded_at: iso(5), mode: 'fer', sensor_error: false, height_mm: 70.1, temperature_c: 27, humidity_percent: 100 }
   ];
   await late.vm.refresh(); await drain();
-  assert.equal(late.vm.summary.baselineStatus, 'late');
-  assert.equal(late.vm.summary.baselineHeightMm, null, 'a late first height never becomes the feeding baseline');
-  assert.equal(late.vm.summary.peakExpansionPercent, null);
-  assert.equal(late.vm.expansionText, '—', 'the home metric does not invent a ratio');
-  assert.equal(late.vm.state.label, '起始高度未知');
-  assert.equal(late.vm.jarLevel, null, 'the jar has no trustworthy level without a baseline');
-  assert.match(late.vm.jarCaption, /起始高度未知/);
-  assert.doesNotMatch(late.vm.jarCaption, /暂无高度数据/, 'readings exist; the problem is the missing starting point');
-  assert.equal(late.vm.jarStatus.label, '起始高度未知');
-  assert.doesNotMatch(late.vm.jarStatus.label, /采样不足/, 'a late baseline is not a sampling outage');
+  assert.equal(late.vm.summary.baselineStatus, 'established');
+  assert.ok(Math.abs(late.vm.summary.baselineHeightMm - 61.9) < 1e-9, 'the baseline averages the first five visible points');
+  assert.ok(Math.abs(late.vm.summary.peakExpansionPercent - (70.1 / 61.9 - 1) * 100) < 1e-9);
+  assert.equal(late.vm.expansionText, '1.13倍');
+  assert.equal(late.vm.state.label, '进行中');
+  assert.notEqual(late.vm.jarLevel, null, 'a measured baseline still drives the jar level');
+  assert.doesNotMatch(late.vm.jarCaption, /暂无高度数据/);
+  assert.notEqual(late.vm.jarStatus.label, '采样不足');
+
+  // 关联确实晚于开喂，而且这期间设备被别的酵种占用：不能回填头部，必须如实说覆盖不完整。
+  late.state.links = [
+    { starter_id: 's2', device_id: 'd1', active_from: iso(200), active_to: iso(95) },
+    { starter_id: 's1', device_id: 'd1', active_from: iso(65), active_to: null }
+  ];
+  await late.vm.refresh(); await drain();
+  assert.equal(late.vm.summary.coverageStartsLate, true);
+  assert.equal(late.vm.state.label, '关联晚于开喂');
+  assert.equal(late.vm.jarStatus.label, '关联不完整');
   const lateHtml = await late.html();
-  assert.match(lateHtml, /起始高度未知/);
-  assert.doesNotMatch(lateHtml, />1\.\d\d倍</, 'no precise multiple on the device home');
+  assert.match(lateHtml, /关联晚于开喂/);
   late.stop();
 }
 

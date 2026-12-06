@@ -88,7 +88,6 @@ export function roundState(summary = {}) {
   }
   if (summary.baselineStatus === 'pending') return { label: '基线计算中', tone: 'pending' };
   if (summary.dataQuality === 'stale') return { label: '数据中断', tone: 'pending' };
-  if (summary.baselineStatus === 'late') return { label: '起始高度未知', tone: 'pending' };
   if (summary.coverageStartsLate) return { label: '关联晚于开喂', tone: 'pending' };
   if (summary.coverageBroken) return { label: '关联有中断', tone: 'pending' };
   if (summary.baselineIncomplete) return { label: '基线采样未满', tone: 'pending' };
@@ -178,7 +177,7 @@ export function createRecordsLoader(api) {
           ]);
           const closures = await api.loadWindowClosures(userId, feedings.map((row) => row.id));
           // 日历标记只认某一轮实际归属，不认仅存在于设置页的共享设备关联。
-          const rounds = starterRoundDeviceWindows(links, { starterId, feedings, closures });
+          const rounds = starterRoundDeviceWindows(links, { starterId, feedings, closures, allLinks: links });
           const visible = clipWindows(rounds, Date.parse(range.from), Date.parse(range.to))
             .filter(window => window.to - window.from >= BUCKET_MS);
           if (!visible.length) return {};
@@ -276,7 +275,7 @@ export function createRecordsLoader(api) {
         catch { notices.push('手动结束信息暂不可用，设备摘要可能包含已结束轮次的读数。'); }
         if (!current()) return { links, samples: [], summaries: [], notices };
         const plans = starterIds.flatMap((starterId) => windowReadPlans(
-          starterRoundDeviceWindows(links, { starterId, feedings, closures }),
+          starterRoundDeviceWindows(links, { starterId, feedings, closures, allLinks: links }),
           { from: Date.parse(range.from), to: Date.parse(range.to) }
         ).map((plan) => ({ ...plan, starterId })));
         const samples = []; const summaries = [];
@@ -331,7 +330,7 @@ export function recordsDayModel({ day, facts = [], context, devices, now = Date.
     // 轮次归属取该酵种的全部关联窗口（含已关闭、重绑后的多段）：窗口可以晚于喂养时刻开始。
     const starterLinks = (devices?.links || []).filter(link => link.starter_id === feeding.starter_id);
     const fedAt = Date.parse(feeding.occurred_at);
-    const attributed = roundDeviceWindows(starterLinks, { feeding, feedings, nextFeedingAt: next?.occurred_at, windowEndedAt: closure?.ended_at, now });
+    const attributed = roundDeviceWindows(starterLinks, { feeding, feedings, nextFeedingAt: next?.occurred_at, windowEndedAt: closure?.ended_at, now, allLinks: devices?.links });
     const link = linkCoveringInstant(starterLinks, feeding.occurred_at, { starterId: feeding.starter_id }) || attributed[0];
     const summary = summarizeFeedingMeasurements({ feeding, link, links: attributed, measurements: devices?.samples.filter(row => row.starter_id === feeding.starter_id) || [], now, nextFeedingAt: next?.occurred_at, windowEndedAt: closure?.ended_at, windowEndedReason: closure?.reason });
     return { ...feeding, summary, closure, deviceId: link?.device_id || '', linked: !!link, boundaryPending: !context || context.closuresComplete === false || context.notices.some(notice => notice.includes('相邻喂养')) };

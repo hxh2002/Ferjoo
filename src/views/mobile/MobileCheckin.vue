@@ -80,7 +80,6 @@ const evidenceHint = computed(() => {
   if (proof.unavailableReason) return proof.unavailableReason;
   if (!summary) return '';
   if (summary.baselineStatus === 'pending') return '基线计算中…';
-  if (summary.baselineStatus === 'late') return '首个有效高度晚于开喂超过 40 分钟，起始高度未知，暂无法计算膨胀倍数。';
   if (summary.baselineStatus === 'insufficient') return '基线采样不足，暂无法计算膨胀倍数。';
   if (summary.coverageStartsLate) return summary.baselineSource === 'manual'
     ? '设备关联晚于本轮喂养开始；已按手工起始高度计算膨胀倍数。'
@@ -91,19 +90,17 @@ const evidenceHint = computed(() => {
   if (summary.baselineIncomplete) return '基线采样未满，膨胀倍数仅供参考。';
   return '';
 });
-// 证据卡上的起始高度必须说清「为什么是空的」：迟到、不足、待定是三种不同状态。
+// 证据卡上的起始高度必须说清「为什么是空的」：是关联缺口还是真的样本不足。
 const evidenceBaselineText = computed(() => {
   const summary = feedingEvidence.value?.summary;
   if (!summary) return '';
   if (Number.isFinite(Number(summary.baselineHeightMm)) && summary.baselineHeightMm != null) return `${Number(summary.baselineHeightMm).toFixed(1)} mm`;
-  if (summary.baselineStatus === 'late') return '未建立（首个有效高度晚于开喂）';
   if (summary.baselinePending) return '正在采样';
   return '样本不足';
 });
 const evidenceSourceText = computed(() => {
   const summary = feedingEvidence.value?.summary;
   if (!summary) return '';
-  if (summary.baselineStatus === 'late') return '自动基线不可用';
   if (summary.baselineSource === 'manual') return '手工修正';
   if (summary.baselineSource === 'sensor-min') return '传感器窗口（最低点回退）';
   return '传感器窗口';

@@ -126,33 +126,38 @@ assert.match(source, /<span v-if="item\.hint" class="feed-card-hint">\{\{ item\.
   assert.equal(page.roundCards[0].durationLabel, expectedLateDuration, 'restored snapshot duration stays at the summary cutoff instead of wall clock');
   assert.equal(Date.parse(restoreNow) <= actualNow, true);
 
-  const lateSamples = [56.8, 61.4, 61.7, 62.8, 66.8, 70.1].map((height_mm, index) => ({ ...samples[index], recorded_at: at(65 + index * 14) }));
+  // 真实 12-04 13:30 案例：设备在开喂后才绑定，但此前这台设备没有任何别的酵种在用。
+  // 归属回填到开喂时刻后，首五点均值 51.42mm 照旧建立基线 → 1.36 倍、进行中，不再是「数据不足」。
+  const lateLink = [{ ...link, active_from: at(60) }];
+  page.model = dayModel(samples, at(135), {}, lateLink);
+  await Vue.nextTick();
+  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'a late bind with no competing owner backfills the head samples');
+  assert.equal(page.roundCards[0].state, '进行中');
+  assert.equal(page.roundCards[0].hint, '', 'no coverage warning when the head gap provably belongs to this round');
+
+  // 设备确实从开喂后才开始传数据（本轮没有任何设备在观测）：基线取最早可见的五点，倍数照算。
+  const lateSamples = [56.8, 61.4, 61.7, 62.8, 66.8, 70.1].map((height_mm, index) => ({ ...samples[index], height_mm, recorded_at: at(65 + index * 14) }));
   page.model = dayModel(lateSamples, at(139));
   await Vue.nextTick();
-  assert.equal(page.roundCards[0].metrics.peak, '—', 'late first valid heights cannot bypass baseline validity on the card');
-  assert.equal(page.roundCards[0].state, '起始高度未知');
-  assert.match(page.roundCards[0].hint, /起始高度未知，无法计算膨胀倍数/);
-  assert.equal(page.roundCards[0].metrics.temp, '27°C', 'environment metrics survive a missing baseline');
+  assert.equal(page.roundCards[0].metrics.peak, '1.13倍', 'the baseline still averages the first visible points (61.90mm)');
+  assert.equal(page.roundCards[0].metrics.temp, '27°C', 'environment metrics survive a late first height');
   assert.equal(page.roundCards[0].metrics.humidity, '90%');
-  assert.equal(page.roundCards[0].expansion, null);
-  assert.equal(page.roundCards[0].peakExpansion, null);
 
   page.model = dayModel(lateSamples, at(139), { baseline_source: 'manual', baseline_height_mm: 51.42 });
   await Vue.nextTick();
-  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'a valid manual baseline survives late association');
-  assert.equal(page.roundCards[0].state, '进行中', 'the late link starts before feeding; the delayed cadence alone is not a link gap');
+  assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'a valid manual baseline survives late sampling');
+  assert.equal(page.roundCards[0].state, '进行中');
   assert.doesNotMatch(page.roundCards[0].hint, /关联有中断/);
-  assert.doesNotMatch(page.roundCards[0].hint, /起始高度未知/, 'a manual baseline is a real starting height, not an unknown one');
 
-  // 手工基线 + 关联晚于开喂：卡片照算倍数，但徽章与原因必须照实说覆盖不完整。
-  const lateLinks = [{ ...link, active_from: at(55) }];
-  page.model = dayModel(lateSamples, at(139), { baseline_source: 'manual', baseline_height_mm: 51.42 }, lateLinks);
+  // 关联晚于开喂且期间设备被别的酵种占用：不能回填，徽章与原因照实说覆盖不完整。
+  const otherStarter = { starter_id: 's2', device_id: 'd1', active_from: at(-30), active_to: at(55) };
+  page.model = dayModel(samples, at(139), { baseline_source: 'manual', baseline_height_mm: 51.42 }, [{ ...link, active_from: at(55) }, otherStarter]);
   await Vue.nextTick();
   assert.equal(page.roundCards[0].metrics.peak, '1.36倍', 'the manual ratio still comes from the summary');
   assert.equal(page.roundCards[0].state, '关联晚于开喂');
   assert.match(page.roundCards[0].hint, /关联晚于开喂/);
 
-  // 中途断档：基线不动，倍数照算，徽章说明中断而不是「起始高度未知」。
+  // 中途断档：基线不动，倍数照算，徽章说明中断而不是把它归成数据不足。
   const gapLinks = [{ ...link, active_to: at(52) }, { ...link, active_from: at(95) }];
   const gapRows = [51.1, 50.7, 51.4, 49.6, 54.3].map((height_mm, index) => ({ ...samples[index], recorded_at: at(3 + index * 10) }))
     .concat([{ ...samples[5], recorded_at: at(100) }]);
@@ -192,8 +197,7 @@ assert.deepEqual(roundState({ windowStatus: 'closed', windowEndReason: 'auto' })
 assert.deepEqual(roundState({ windowStatus: 'in_progress', baselineStatus: 'pending' }), { label: '基线计算中', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'stale' }), { label: '数据中断', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'insufficient' }), { label: '数据不足', tone: 'pending' });
-assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', baselineStatus: 'late' }), { label: '起始高度未知', tone: 'pending' });
-assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', baselineSource: 'manual', coverageStartsLate: true }), { label: '关联晚于开喂', tone: 'pending' });
+assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', coverageStartsLate: true }), { label: '关联晚于开喂', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', coverageBroken: true }), { label: '关联有中断', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial', baselineIncomplete: true }), { label: '基线采样未满', tone: 'pending' });
 assert.deepEqual(roundState({ windowStatus: 'in_progress', dataQuality: 'partial' }), { label: '数据不完整', tone: 'pending' });
