@@ -124,14 +124,50 @@ export function markReadRange(from, to) {
 }
 
 /**
- * 把历史窗口裁剪到 [from, to) 并给出「每段窗口各读一次」的读取计划。
- * 空窗期（解绑/换绑之间的缺口）与其间可能属于其他酵种的时段都不会发起读取，
- * 因此不依赖读到后再过滤，从源头上避免混入别人的读数。
+ * 整轮读取计划：只挑与 [from, to) 有交集的轮次窗口，但每段都按整轮窗口读取，不裁到自然日。
+ * 日记的轮次摘要必须看到整轮证据：把窗口裁到当天会让基线、峰值与均温均湿各算各的一段，
+ * 同一轮跨天喂养在开始日与次日给出不同数字。空窗期与别的酵种占用的时段依旧不发起读取。
  */
-export function windowReadPlans(windows, { from, to }) {
-  return clipWindows(windows, from, to)
+export function roundWindowReadPlans(windows, { from, to }) {
+  return (windows || [])
+    .filter((window) => window.from < to && window.to > from)
     .filter((window) => window.to - window.from >= BUCKET_MS)
-    .map((window) => ({ window, from: new Date(window.from).toISOString(), to: new Date(window.to).toISOString() }));
+    // 轮次窗口的终点来自轮次边界（下一轮 / 手动结束 / 现在），恒为有限值；万一不是，退回调用方的上限。
+    .map((window) => ({ window, from: new Date(window.from).toISOString(), to: new Date(Number.isFinite(window.to) ? window.to : to).toISOString() }));
+}
+
+// 整轮读取可能超过采样服务的单次分页上限（40 页 × 1000 行）：按最后一条读数续读，
+// 读不全时由调用方明确提示「未完整加载」，不把截断当成完整证据。
+const ROUND_READ_CONTINUATIONS = 4;
+const ROUND_READ_MAX_ROWS = 40000;
+const rowKey = (row) => row?.id ?? `${row?.recorded_at}`;
+
+async function readRoundWindow(service, deviceId, { from, to, starterId }) {
+  const first = await service.range(deviceId, { from, to, starterId });
+  if (!first || first.error || first.complete || !first.rows?.length) return first;
+  const seen = new Set(first.rows.map(rowKey));
+  const rows = [...first.rows];
+  // 采样服务按十分钟桶返回、桶内取最新一条，所以最后一行的时刻就是已读到的最后时刻。
+  let cursor = first.rows.at(-1)?.recorded_at;
+  let complete = false;
+  for (let attempt = 0; attempt < ROUND_READ_CONTINUATIONS && rows.length < ROUND_READ_MAX_ROWS; attempt += 1) {
+    // 剩余不足十分钟时采样服务会直接拒绝，这一段只能如实标成未完整。
+    if (!cursor || Date.parse(to) - Date.parse(cursor) < BUCKET_MS) break;
+    let next;
+    // 续读异常不丢已读到的行：保留它们并如实标成未完整，页面既给数据也给原因。
+    try { next = await service.range(deviceId, { from: cursor, to, starterId }); } catch { break; }
+    // 登录过期必须如实上报（需要重新登录），不能被「未完整加载」盖掉。
+    if (next?.errorKind === 'auth') return { ...first, rows, complete: false, error: next.error, errorKind: 'auth' };
+    if (!next || next.error) break;
+    const fresh = (next.rows || []).filter((row) => !seen.has(rowKey(row)));
+    fresh.forEach((row) => seen.add(rowKey(row)));
+    rows.push(...fresh);
+    if (next.complete) { complete = true; break; }
+    const last = (next.rows || []).at(-1)?.recorded_at;
+    if (!last || last === cursor || !fresh.length) break;
+    cursor = last;
+  }
+  return { ...first, rows, complete, limited: !complete };
 }
 
 export function createRecordsLoader(api) {
@@ -247,8 +283,10 @@ export function createRecordsLoader(api) {
       const state = entry(day, [...starterIds].sort().join(','));
       if (!state.devices) state.devices = (async () => {
         const range = recordDayRange(day); const notices = [];
-        // 与日历采样标记（marks）同一口径：账号全部关联 + 全部喂养 + 手动结束，按轮次归属裁剪到当天。
-        // 这样重绑后的每一段历史窗口都会被读到，空窗期和别的酵种占用的时段既不读取也不计入摘要。
+        // 与日历采样标记（marks）同一口径：账号全部关联 + 全部喂养 + 手动结束，按轮次归属取窗口。
+        // 与当天有交集的轮次按「整轮窗口」读取（见 roundWindowReadPlans）：卡片上的比例、时长与结束原因
+        // 本来就是整轮口径，指标也必须是整轮口径，否则跨天喂养在开始日与次日会算出两组不同的数字。
+        // 空窗期和别的酵种占用的时段依旧不读取，也不计入摘要。
         const listFeedings = async () => {
           const rows = [];
           for (let offset = 0; current(); offset += 200) {
@@ -274,13 +312,15 @@ export function createRecordsLoader(api) {
         try { closures = await api.loadWindowClosures(userId, feedings.map(row => row.id)); }
         catch { notices.push('手动结束信息暂不可用，设备摘要可能包含已结束轮次的读数。'); }
         if (!current()) return { links, samples: [], summaries: [], notices };
-        const plans = starterIds.flatMap((starterId) => windowReadPlans(
+        const plans = starterIds.flatMap((starterId) => roundWindowReadPlans(
           starterRoundDeviceWindows(links, { starterId, feedings, closures, allLinks: links }),
           { from: Date.parse(range.from), to: Date.parse(range.to) }
         ).map((plan) => ({ ...plan, starterId })));
         const samples = []; const summaries = [];
         if (!plans.length) return { links, samples, summaries, notices };
         const service = await api.mobileDeviceService();
+        const dayFrom = Date.parse(range.from);
+        const dayTo = Date.parse(range.to);
         const byDevice = new Map();
         for (const plan of plans) {
           if (!byDevice.has(plan.window.deviceId)) byDevice.set(plan.window.deviceId, []);
@@ -293,7 +333,7 @@ export function createRecordsLoader(api) {
             if (Date.parse(planTo) - Date.parse(plan.from) < BUCKET_MS) continue;
             try {
               // 只读该酵种自己的时段；RPC 回退继续限定 starterId，别的酵种窗口内的读数不会返回。
-              const result = await service.range(deviceId, { from: plan.from, to: planTo, starterId: plan.starterId });
+              const result = await readRoundWindow(service, deviceId, { from: plan.from, to: planTo, starterId: plan.starterId });
               if (!current()) return;
               // 登录过期 / 无权限 / 空数据是三种不同情况：不能都说成「没有数据」。
               if (result.error) {
@@ -304,11 +344,15 @@ export function createRecordsLoader(api) {
               const windows = clipWindows([plan.window], Date.parse(plan.from), Date.parse(planTo));
               const rows = result.rows.filter(row => (!row.device_id || row.device_id === deviceId) && rowInWindows({ ...row, device_id: deviceId }, windows));
               if (!rows.length) continue;
+              // 轮次证据取整轮；「本日全部数据」入口与空态判断仍只看当天，两种口径各取所需。
+              const roundRows = rows.map(row => ({ ...row, device_id: deviceId, starter_id: plan.starterId }));
+              samples.push(...roundRows);
+              const dayRows = roundRows.filter(row => { const at = Date.parse(row.recorded_at); return at >= dayFrom && at < dayTo; });
+              if (!dayRows.length) continue;
               const key = `device:${plan.starterId}:${deviceId}:${day}`;
               const existing = summaries.find(row => row.id === key);
-              if (existing) { existing.samples.push(...rows); existing.partial ||= !result.complete; }
-              else summaries.push({ id: key, kind: 'device', starter_id: plan.starterId, device_id: deviceId, day, samples: rows, partial: !result.complete });
-              samples.push(...rows.map(row => ({ ...row, device_id: deviceId, starter_id: plan.starterId })));
+              if (existing) { existing.samples.push(...dayRows); existing.partial ||= !result.complete; }
+              else summaries.push({ id: key, kind: 'device', starter_id: plan.starterId, device_id: deviceId, day, samples: dayRows, partial: !result.complete });
             } catch { notices.push('部分设备数据读取失败，喂养与观察记录不受影响。'); }
           }
         }));
@@ -337,11 +381,14 @@ export function recordsDayModel({ day, facts = [], context, devices, now = Date.
   }
   const events = facts.map(row => row.kind === 'feeding' ? round(feedings.find(item => item.id === row.id)) : row);
   const continuations = feedings.filter(row => Date.parse(row.occurred_at) < Date.parse(from)).map(round).filter(row => !row.summary.windowClosedAt || Date.parse(row.summary.windowClosedAt) > Date.parse(from));
+  // 「当天喂养」仍只数当天开始的轮次；跨日延续单列，两者口径不同，不能互相替代。
+  const feedingCount = context ? feedings.filter(row => Date.parse(row.occurred_at) >= Date.parse(from) && Date.parse(row.occurred_at) < Date.parse(to)).length : facts.filter(row => row.kind === 'feeding').length;
   return {
     // 所有派生字段共用同一截点；持久化恢复后不能把旧摘要与新的 Date.now() 混用。
     asOf: new Date(now).toISOString(),
     events, continuations,
-    feedingCount: context ? feedings.filter(row => Date.parse(row.occurred_at) >= Date.parse(from) && Date.parse(row.occurred_at) < Date.parse(to)).length : facts.filter(row => row.kind === 'feeding').length,
+    feedingCount,
+    continuationCount: continuations.length,
     devices: devices?.summaries || []
   };
 }

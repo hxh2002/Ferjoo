@@ -100,7 +100,13 @@ const dayHeading = computed(() => {
   const date = new Date(`${selectedDay.value}T12:00:00`);
   return Number.isFinite(date.getTime()) ? `${date.getMonth() + 1} 月 ${date.getDate()} 日` : '';
 });
-const feedingCaption = computed(() => `当天喂养 · ${model.value?.feedingCount || 0} 次`);
+// 「当天喂养」只数当天开始的轮次；跨日延续单列，两者口径不同，计数为 0 时也能解释卡片从哪来。
+// 旧快照没有 continuationCount，退回按 continuations 数组数，保证读缓存恢复后文案不丢。
+const feedingCaption = computed(() => {
+  const feedingCount = model.value?.feedingCount || 0;
+  const carried = model.value?.continuationCount ?? model.value?.continuations?.length ?? 0;
+  return `当天喂养 · ${feedingCount} 次${carried ? ` · 跨日延续 ${carried} 轮` : ''}`;
+});
 const dateKey = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 function shiftDate(value, amount) {
   const date = new Date(`${value}T12:00:00`);
@@ -200,6 +206,7 @@ function roundItem(row, carried, now) {
   return {
     id: `round:${row.id}`, kind: 'round', at: from, atEnd: to,
     from: range.from,
+    carried,
     startedLabel: carried ? `${new Date(from).getMonth() + 1} 月 ${new Date(from).getDate()} 日 ${range.from}` : range.from,
     toLabel: closed ? range.to : '现在',
     titleTip: range.title,
@@ -228,7 +235,9 @@ function roundHint(summary, linked, boundaryPending) {
     else if (summary.baselineStatus === 'insufficient') hints.push('基线采样不足');
     if (summary.coverageStartsLate) hints.push('关联晚于开喂');
     if (summary.coverageBroken && !summary.coverageStartsLate) hints.push('关联有中断');
-    if (summary.heightStale) hints.push('数据偏旧，沿用上次读数');
+    // 卡片上的三项是整轮窗口内的最大值与均值，设备停止上传不会让它们变成「旧值」；
+    // 真正的影响是窗口尾部没被观测到，峰值可能还没出现。真实中断照实说，但不暗示数字是冻结的。
+    if (summary.heightStale) hints.push(`${summary.windowClosed ? '结束前设备已停止上传' : '设备已停止上传'}，峰值可能偏低`);
     if (summary.baselineIncomplete) hints.push('基线采样未满，仅供参考');
   }
   if (boundaryPending) hints.push('结束边界待核实');
@@ -629,7 +638,10 @@ onUnmounted(() => {
             <RouterLink v-for="item in roundCards" :key="item.id" class="feed-card" :to="item.to" :title="item.titleTip">
               <span class="feed-card-head">
                 <strong>{{ item.startedLabel }} 喂养</strong>
-                <span v-if="item.state" class="feed-card-state">{{ item.state }}</span>
+                <span class="feed-card-meta">
+                  <span v-if="item.state" class="feed-card-state">{{ item.state }}</span>
+                  <span v-if="item.carried" class="feed-card-carried">跨日延续</span>
+                </span>
                 <span class="feed-card-detail">详情 ›</span>
               </span>
               <span class="feed-card-sub">喂养比例 {{ item.ratioLabel }} · 发酵 {{ item.durationLabel }}</span>
@@ -698,9 +710,12 @@ onUnmounted(() => {
 .doctor-link img{display:block;flex:none}
 /* 画板 370:8502：327×137，圆角 18，阴影 0 3 12 rgba(77,46,26,.06)，内边距 10/14/14。 */
 .feed-card{display:grid;gap:8px;min-height:137px;padding:10px 14px 14px;border-radius:18px;background:var(--surface-card);box-shadow:0 3px 12px rgba(77,46,26,.06);color:inherit;text-decoration:none}
-.feed-card-head{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:baseline;gap:8px}
+.feed-card-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:baseline;gap:8px}
 .feed-card-head strong{font-size:15px;line-height:20px;font-weight:500}
+.feed-card-meta{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:8px;min-width:0}
 .feed-card-state{font-size:11px;line-height:20px;font-weight:400;color:var(--text-secondary)}
+/* 跨日延续与状态同属「这条轮次的时间说明」：同一行文字样式，读者一眼看出它不是今天新开的喂养。 */
+.feed-card-carried{font-size:11px;line-height:20px;font-weight:400;color:var(--m-text-link)}
 .feed-card-detail{justify-self:end;font-size:12px;line-height:20px;font-weight:500;color:var(--m-text-link)}
 .feed-card-sub{font-size:11px;line-height:16px;color:var(--text-secondary)}
 .feed-card-hint{font-size:11px;line-height:16px;color:var(--warning-text)}

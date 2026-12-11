@@ -72,6 +72,13 @@ assert.match(source, /最高膨胀倍数/);
 assert.match(source, /平均温度/);
 assert.match(source, /平均湿度/);
 // 轮次卡片是当天的主线，「本日全部数据」胶囊排在卡片之后、观察记录之前。
+// 跨日标记真正渲染到卡片上（原来只拼进 sub 却没有模板消费），计数把当天开始与跨日延续分开。
+assert.match(source, /<span v-if="item\.carried" class="feed-card-carried">跨日延续<\/span>/, 'a carried round is visibly marked');
+assert.match(source, /\.feed-card-carried\{/);
+assert.match(source, /跨日延续 \$\{carried\} 轮/);
+assert.match(source, /model\.value\?\.continuationCount \?\? model\.value\?\.continuations\?\.length/, 'old persisted snapshots without the new field still get a caption');
+assert.match(source, /开始前设备已停止上传|结束前设备已停止上传|设备已停止上传/);
+assert.doesNotMatch(source, /沿用上次读数/, 'the card no longer claims the three metrics are frozen');
 assert.ok(source.indexOf('record-group round-group') < source.indexOf('record-group day-data-group'), 'rounds appear above the day-data pill');
 assert.ok(source.indexOf('record-group day-data-group') < source.indexOf('record-group observation-group'), 'the pill stays where the old group sat');
 assert.match(source, /class="feed-card"/);
@@ -280,7 +287,8 @@ assert.equal(partial.summaries.length,1,'one device failure does not prevent the
 assert.ok(partial.notices.some(value => value.includes('设备数据读取失败')));
 assert.equal(partial.samples[0].device_id,'ok','only linked device sample is used');
 
-// 日记的设备摘要与日历采样标记同一口径：按全部历史轮次窗口读取，空窗期不读、也不混入别的酵种时段。
+// 日记的设备读取与日历采样标记同一口径：按全部历史轮次窗口读取，空窗期不读、也不混入别的酵种时段。
+// 与当天有交集的轮次按整轮窗口读取（轮次证据），「本日全部数据」入口仍只收当天。
 {
   const day = (d) => recordDayRange(d).from;
   const noon = new Date(`${'2026-10-21'}T12:00:00`).toISOString();
@@ -304,14 +312,162 @@ assert.equal(partial.samples[0].device_id,'ok','only linked device sample is use
   });
   const summary = await loader.devices('u1', '2026-10-21', ['s1']);
   assert.equal(reads.length, 2, 'one read per historical window instead of one read for the whole day');
-  assert.deepEqual(reads.map((read) => [read.from, read.to]), [
-    [day('2026-10-21'), noon],
-    [evening, new Date(recordDayRange('2026-10-22').from).toISOString()]
-  ], 'reads stop at each window edge; the unbound gap is never requested');
+  // 轮次证据按整轮读取：与当天有交集的窗口从喂养时刻读起（基线要看到本轮起点），不再裁到当天零点。
+  assert.deepEqual([reads[0].from, reads[0].to], [day('2026-10-18'), noon], 'a round window touching the day is read whole, starting at the feeding moment');
+  assert.equal(reads[1].from, evening, 'the reopened window still starts at its own edge; the unbound gap is never requested');
   assert.ok(reads.every((read) => read.starterId === 's1'), 'every read is scoped to the starter');
   const hours = summary.samples.map((row) => new Date(row.recorded_at).getHours()).sort((a, b) => a - b);
   assert.deepEqual(hours, [8, 20], 'the sample inside the unbound gap is not attributed to the starter');
   assert.equal(summary.summaries.length, 1, 'both windows share one daily device summary');
+  assert.deepEqual(summary.summaries[0].samples.map((row) => new Date(row.recorded_at).getHours()).sort((a, b) => a - b), [8, 20], 'the day entry still only holds that day\'s samples');
+}
+
+// 跨天喂养回归：12-10 22:54 开喂、12-11 11:12 手动结束，午夜 00:00–00:50 读数异常偏低。
+// 旧实现把采样裁到所选自然日：10 号只看到前 66 分钟、11 号把午夜低读数当基线算出 ~20 倍假峰值。
+// 现在两天都按整轮读取，指标、基线、提示必须完全一致，且不再误报「数据偏旧」。
+{
+  const localIso = (value) => new Date(value).toISOString();
+  const fedAt = localIso('2026-12-10T22:54:00');
+  const closedAt = localIso('2026-12-11T11:12:00');
+  const feedingCross = { id: 'cross-feed', kind: 'feeding', starter_id: 's1', occurred_at: fedAt, ratio: '1:5:5', input: {} };
+  const links = [{ starter_id: 's1', device_id: 'd1', active_from: localIso('2026-12-01T00:00:00'), active_to: null }];
+  const closure = { feeding_id: 'cross-feed', ended_at: closedAt, reason: 'manual' };
+  // 10 分钟一个点；午夜前五个点掉到 5mm，其余按 20mm 线性涨到 100mm。
+  const rows = [];
+  for (let at = Date.parse(fedAt); at <= Date.parse(closedAt); at += 10 * 60000) {
+    const minutes = (at - Date.parse(fedAt)) / 60000;
+    const low = at >= Date.parse(localIso('2026-12-11T00:00:00')) && at <= Date.parse(localIso('2026-12-11T00:50:00'));
+    rows.push({
+      id: `m${minutes}`, device_id: 'd1', starter_id: 's1', recorded_at: new Date(at).toISOString(),
+      mode: 'fer', sensor_error: false, height_mm: low ? 5 : 20 + (80 * minutes) / 738,
+      temperature_c: 25 - minutes / 738, humidity_percent: 100
+    });
+  }
+  const lastBucketAt = Date.parse(rows.at(-1).recorded_at);
+  const api = {
+    listStarterDeviceLinks: async () => links,
+    listCareRecords: async ({ kind, from, to, starterId }) => {
+      if (kind !== 'feeding') return [];
+      return [feedingCross].filter((row) => (!from || row.occurred_at >= from) && (!to || row.occurred_at < to)
+        && (!starterId || row.starter_id === starterId));
+    },
+    loadWindowClosures: async () => [closure],
+    mobileDeviceService: async () => ({ range: async (deviceId, { from, to }) => ({
+      complete: true,
+      rows: rows.filter((row) => row.recorded_at >= from && row.recorded_at <= to)
+    }) })
+  };
+  const reads = [];
+  const countedApi = { ...api, mobileDeviceService: async () => ({ range: async (deviceId, range) => {
+    reads.push({ from: range.from, to: range.to });
+    return api.mobileDeviceService().then((service) => service.range(deviceId, range));
+  } }) };
+  const loader = createRecordsLoader(countedApi);
+  const startDay = await loader.devices('u1', '2026-12-10', ['s1']);
+  const nextDay = await loader.devices('u1', '2026-12-11', ['s1']);
+  assert.ok(reads.every((read) => read.from === fedAt), 'both days read from the feeding moment, not from midnight');
+  const summaries = {};
+  for (const [day, devices, facts] of [['2026-12-10', startDay, [feedingCross]], ['2026-12-11', nextDay, []]]) {
+    const model = recordsDayModel({
+      day, facts, now: Date.parse(localIso('2026-12-12T12:00:00')),
+      context: { feedings: [feedingCross], closures: [closure], closuresComplete: true, notices: [] },
+      devices
+    });
+    const round = [...model.events, ...model.continuations].find((row) => row.id === 'cross-feed');
+    assert.ok(round, `${day} still shows the round`);
+    assert.equal(round.summary.windowClosedAt, closedAt);
+    summaries[day] = { model, summary: round.summary, linked: round.linked };
+  }
+  const keys = ['baselineHeightMm', 'baselineSource', 'peakExpansionPercent', 'meanTempC', 'meanHumidityPercent', 'heightStale', 'dataQuality', 'baselineIncomplete'];
+  for (const key of keys) {
+    assert.deepEqual(summaries['2026-12-10'].summary[key], summaries['2026-12-11'].summary[key], `${key} must agree across the two days`);
+  }
+  assert.ok(summaries['2026-12-10'].summary.baselineHeightMm > 15, 'the midnight dip is no longer mistaken for the baseline');
+  assert.ok(summaries['2026-12-10'].summary.peakExpansionPercent < 400, 'no ~19x phantom multiple from a midnight baseline');
+  assert.equal(summaries['2026-12-10'].summary.heightStale, false, 'no stale false alarm from a day-clipped read');
+  assert.equal(summaries['2026-12-11'].model.feedingCount, 0);
+  assert.equal(summaries['2026-12-11'].model.continuationCount, 1, 'the carried round is counted separately');
+  assert.equal(summaries['2026-12-10'].model.feedingCount, 1);
+  assert.equal(summaries['2026-12-10'].model.continuationCount, 0);
+  assert.ok(nextDay.samples.length > 0, 'next-day samples include the pre-midnight evidence needed by the round');
+  assert.ok(nextDay.summaries[0].samples.every((row) => row.recorded_at >= localIso('2026-12-11T00:00:00')), 'the day-data entry still only holds that day');
+  // 开始日的卡片与次日的卡片取同一份摘要，展示值一致。
+  assert.equal(formatExpansionRatio(1 + summaries['2026-12-10'].summary.peakExpansionPercent / 100),
+    formatExpansionRatio(1 + summaries['2026-12-11'].summary.peakExpansionPercent / 100));
+  // 真实中断仍然要报：删掉最后两小时的读数后，两天都应提示设备停止上传。
+  const truncated = rows.filter((row) => Date.parse(row.recorded_at) <= Date.parse(closedAt) - 2 * 3600000);
+  const interrupted = createRecordsLoader({ ...api, mobileDeviceService: async () => ({ range: async (deviceId, { from, to }) => ({
+    complete: true, rows: truncated.filter((row) => row.recorded_at >= from && row.recorded_at <= to)
+  }) }) });
+  const staleDay = await interrupted.devices('u1', '2026-12-11', ['s1']);
+  const staleModel = recordsDayModel({
+    day: '2026-12-11', facts: [], now: Date.parse(localIso('2026-12-12T12:00:00')),
+    context: { feedings: [feedingCross], closures: [closure], closuresComplete: true, notices: [] }, devices: staleDay
+  });
+  assert.equal(staleModel.continuations[0].summary.heightStale, true, 'a genuine device outage still raises the stale flag');
+  assert.ok(lastBucketAt > Date.parse(localIso('2026-12-11T10:00:00')));
+}
+
+// 整轮读取超过单次分页上限时必须续读，读不全要如实标注，不能把截断当完整证据。
+{
+  const fedAt = new Date('2026-12-01T00:00:00').toISOString();
+  const closedAt = new Date('2026-12-03T00:00:00').toISOString();
+  const feedingLong = { id: 'long-feed', kind: 'feeding', starter_id: 's1', occurred_at: fedAt, ratio: '1:2:2', input: {} };
+  const all = [];
+  for (let at = Date.parse(fedAt); at <= Date.parse(closedAt); at += 60000) {
+    all.push({ id: `r${at}`, device_id: 'd1', starter_id: 's1', recorded_at: new Date(at).toISOString(), mode: 'fer', sensor_error: false, height_mm: 20 });
+  }
+  let calls = 0;
+  const paged = createRecordsLoader({
+    listStarterDeviceLinks: async () => [{ starter_id: 's1', device_id: 'd1', active_from: fedAt, active_to: null }],
+    listCareRecords: async ({ kind }) => kind === 'feeding' ? [feedingLong] : [],
+    loadWindowClosures: async () => [{ feeding_id: 'long-feed', ended_at: closedAt, reason: 'manual' }],
+    mobileDeviceService: async () => ({ range: async (deviceId, { from, to }) => {
+      calls += 1;
+      const scoped = all.filter((row) => row.recorded_at >= from && row.recorded_at <= to);
+      // 模拟服务的单次上限：只回前 1000 行并标 complete=false。
+      return { complete: scoped.length <= 1000, rows: scoped.slice(0, 1000) };
+    } })
+  });
+  const result = await paged.devices('u1', '2026-12-02', ['s1']);
+  assert.ok(calls > 1, 'a truncated round read is continued instead of silently accepted');
+  assert.equal(result.samples.length, all.length - 1, 'continuation reads the whole round; only the right-open end row is excluded');
+  assert.equal(result.notices.length, 0, 'a fully recovered read raises no incompleteness notice');
+  assert.equal(result.summaries[0].partial, false);
+  assert.ok(result.summaries[0].samples.every((row) => new Date(row.recorded_at).getDate() === 2), 'the day entry is still day-scoped');
+}
+
+// 续读也读不完（超过续读上限）时，必须明确提示未完整加载，而不是把截断当完整证据。
+{
+  const fedAt = new Date('2026-12-01T00:00:00').toISOString();
+  const closedAt = new Date('2026-12-20T00:00:00').toISOString();
+  const feedingHuge = { id: 'huge-feed', kind: 'feeding', starter_id: 's1', occurred_at: fedAt, ratio: '1:2:2', input: {} };
+  const all = [];
+  for (let at = Date.parse(fedAt); at <= Date.parse(closedAt); at += 60000) {
+    all.push({ id: `r${at}`, device_id: 'd1', starter_id: 's1', recorded_at: new Date(at).toISOString(), mode: 'fer', sensor_error: false, height_mm: 20 });
+  }
+  const capped = createRecordsLoader({
+    listStarterDeviceLinks: async () => [{ starter_id: 's1', device_id: 'd1', active_from: fedAt, active_to: null }],
+    listCareRecords: async ({ kind }) => kind === 'feeding' ? [feedingHuge] : [],
+    loadWindowClosures: async () => [{ feeding_id: 'huge-feed', ended_at: closedAt, reason: 'manual' }],
+    mobileDeviceService: async () => ({ range: async (deviceId, { from, to }) => {
+      const scoped = all.filter((row) => row.recorded_at >= from && row.recorded_at <= to);
+      return { complete: scoped.length <= 1000, rows: scoped.slice(0, 1000) };
+    } })
+  });
+  const result = await capped.devices('u1', '2026-12-10', ['s1']);
+  assert.ok(result.samples.length < all.length, 'the read really was truncated');
+  assert.ok(result.notices.some((note) => note.includes('未完整加载')), 'incomplete evidence is surfaced, not presented as complete');
+  // 续读上限内还没读到所选日：当天入口可以没有数据，但只要出现了就必须标 partial。
+  for (const summary of result.summaries) {
+    assert.equal(summary.partial, true, 'a truncated round marks the day entry partial');
+    assert.ok(summary.samples.every((row) => new Date(row.recorded_at).getDate() === 10), 'the day entry is still day-scoped');
+  }
+  // 截断点之后（读到的最后一天）的摘要同样按天裁剪。
+  const lastRead = result.samples.at(-1);
+  assert.ok(lastRead, 'partial evidence is still returned rather than dropped');
+  const lastDay = new Date(lastRead.recorded_at).getDate();
+  assert.ok(lastDay < 10, 'the truncation point really is before the selected day');
 }
 
 // 日期圆形背景只代表当前酵种关联时段内的正式采样，休眠、故障及其他设备不算。
